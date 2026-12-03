@@ -562,17 +562,12 @@ def test_mcp_uncertain_and_labelled_dispatch(monkeypatch):
     # call_tool must not inherit a leftover bound session from other tests.
     token = active.set(None)
     try:
-        # FastMCP wraps tool exceptions in ToolError; clients distinguish by text.
+        # FastMCP wraps tool exceptions in ToolError; clients distinguish by markers.
         with pytest.raises(ToolError) as plain:
             asyncio.run(server.mcp.call_tool("amiga_exec", {"command": "Version"}))
         plain_text = str(plain.value)
-        assert "uncertain completion" in plain_text
-        assert "not attempted" not in plain_text
-        # Cause chain keeps the typed UncertainCompletion for in-process clients.
-        cause = plain.value.__cause__
-        while cause is not None and not isinstance(cause, UncertainCompletion):
-            cause = cause.__cause__
-        assert isinstance(cause, UncertainCompletion)
+        assert safety.ERR_UNCERTAIN in plain_text
+        assert safety.ERR_NOT_ATTEMPTED not in plain_text
         assert safety.held(HOST)
 
         safety.resume(HOST)
@@ -584,22 +579,11 @@ def test_mcp_uncertain_and_labelled_dispatch(monkeypatch):
             server.amiga_exec("Version", machine="Box")
         text = str(labelled.value)
         assert text.startswith(f"{label}:")
-        assert "uncertain completion" in text
+        assert safety.ERR_UNCERTAIN in text
         assert isinstance(labelled.value, UncertainCompletion)
         assert safety.held(HOST)
 
-        # Same distinction through MCP call_tool with machine=.
-        safety.resume(HOST)
-        ctl2b = _ScriptedCtl()
-        ctl2b._fail_exec = AmigaError("connection closed by amigentd")
-        session.ctl = ctl2b
-        with pytest.raises(ToolError) as mcp_labelled:
-            asyncio.run(server.mcp.call_tool(
-                "amiga_exec", {"command": "Version", "machine": "Box"}))
-        assert label in str(mcp_labelled.value)
-        assert "uncertain completion" in str(mcp_labelled.value)
-
-        # Known non-execution: "not attempted", not uncertain completion.
+        # Known non-execution marker, not uncertain completion.
         safety.resume(HOST)
         ctl3 = _ScriptedCtl()
         ctl3.connected = False
@@ -607,21 +591,34 @@ def test_mcp_uncertain_and_labelled_dispatch(monkeypatch):
         session.ctl = ctl3
         with pytest.raises(ToolError) as missing:
             asyncio.run(server.mcp.call_tool("amiga_exec", {"command": "Version"}))
-        assert "not attempted" in str(missing.value)
-        assert "uncertain completion" not in str(missing.value)
-        cause = missing.value.__cause__
-        while cause is not None and not isinstance(cause, AmigaError):
-            cause = cause.__cause__
-        assert isinstance(cause, AmigaError)
-        assert not isinstance(cause, UncertainCompletion)
+        assert safety.ERR_NOT_ATTEMPTED in str(missing.value)
+        assert safety.ERR_UNCERTAIN not in str(missing.value)
 
-        # Unsupported tools are refused under testing (enforcement, not docs alone).
+        # Allowlist: amiga_restart and amiga_follow are refused (positive list).
         safety.resume()
-        with pytest.raises(ToolError, match="outside the testing-compatible"):
-            asyncio.run(server.mcp.call_tool("amiga_power", {"action": "off"}))
+        for name, args in (
+            ("amiga_restart", {}),
+            ("amiga_follow", {"source": "debug"}),
+            ("amiga_power", {"action": "off"}),
+        ):
+            with pytest.raises(ToolError) as refused:
+                asyncio.run(server.mcp.call_tool(name, args))
+            assert safety.ERR_UNSUPPORTED in str(refused.value), name
     finally:
         active.reset(token)
         session.lookout._pool.shutdown(wait=True)
+
+
+def test_testing_tools_allowlist_is_positive(monkeypatch):
+    """Unassessed tools are absent from the testing profile by default."""
+    import asyncio
+
+    monkeypatch.setenv("AMIGENT_TESTING", "1")
+    shown = {t.name for t in asyncio.run(server.mcp.list_tools())}
+    assert shown == server.TESTING_TOOLS
+    assert "amiga_restart" not in shown
+    assert "amiga_follow" not in shown
+    assert "amiga_exec" in shown
 
 
 def test_default_interactive_regression(monkeypatch):
@@ -711,3 +708,102 @@ def test_follower_keeps_polling_by_default(tmp_path):
     assert calls["n"] == 2
     assert not follower._stop.is_set()
     assert not safety.held(HOST)
+
+
+def test_stdio_mcp_testing_failure_markers(tmp_path):
+    """Actual local MCP stdio exchange: success, not-attempted, uncertain, held, unsupported.
+
+    Distinguishes outcomes by AMIGENT_TESTING_ERR=* markers in tool error text,
+    not by Python exception types (those do not survive JSON-RPC).
+    """
+    import socket
+    import threading
+    import time
+
+    from fakeamiga import FakeAmiga
+    from test_mcp_safety import Stdio, Tripwire, _child_config, _server_env
+
+    # 1. Successful tool result + allowlist via tools/list
+    fake = FakeAmiga()
+    fake.add("SYS:C/Dir", b"dir")
+    ctl = Tripwire()
+    _child_config(tmp_path, None)
+    mcp = Stdio(_server_env(tmp_path, fake.port, ctl.port,
+                            AMIGENT_TESTING="1", AMIGENT_NO_UPDATE_CHECK="1"))
+    try:
+        mcp.start()
+        tools = {t["name"] for t in mcp.request("tools/list")["result"]["tools"]}
+        assert tools == server.TESTING_TOOLS
+        assert "amiga_restart" not in tools
+        listed = mcp.call("amiga_list", {"path": "SYS:"})
+        assert not listed.get("isError")
+        assert "C" in listed["content"][0]["text"]
+    finally:
+        mcp.stop()
+        ctl.close()
+        fake.close()
+
+    # 2 / 4 / 5. Known non-execution, held refusal, unsupported (dead screen port)
+    ctl2 = Tripwire()
+    dead = socket.socket()
+    dead.bind(("127.0.0.1", 0))
+    dead_port = dead.getsockname()[1]
+    dead.close()
+    _child_config(tmp_path / "dead", None)
+    mcp2 = Stdio(_server_env(tmp_path / "dead", dead_port, ctl2.port,
+                             AMIGENT_TESTING="1", AMIGENT_NO_UPDATE_CHECK="1"))
+    try:
+        mcp2.start()
+        failed = mcp2.call("amiga_exec", {"command": "Version"})
+        assert failed.get("isError")
+        text = failed["content"][0]["text"]
+        assert safety.ERR_NOT_ATTEMPTED in text
+        assert safety.ERR_UNCERTAIN not in text
+
+        held = mcp2.call("amiga_exec", {"command": "Version"})
+        assert held.get("isError")
+        assert safety.ERR_HELD in held["content"][0]["text"]
+
+        unsupported = mcp2.call("amiga_restart", {})
+        assert unsupported.get("isError")
+        assert safety.ERR_UNSUPPORTED in unsupported["content"][0]["text"]
+        follow_refused = mcp2.call("amiga_follow", {"source": "debug"})
+        assert follow_refused.get("isError")
+        assert safety.ERR_UNSUPPORTED in follow_refused["content"][0]["text"]
+    finally:
+        mcp2.stop()
+        ctl2.close()
+
+    # 3. Uncertain completion: drop the socket after transmission has begun
+    fake3 = FakeAmiga(exec_delay=3.0)
+    fake3.add("SYS:C/Dir", b"dir")
+    fake3.answers["Version"] = (0, "amigaOS")
+    ctl3 = Tripwire()
+    _child_config(tmp_path / "drop", None)
+    mcp3 = Stdio(_server_env(tmp_path / "drop", fake3.port, ctl3.port,
+                             AMIGENT_TESTING="1", AMIGENT_NO_UPDATE_CHECK="1"))
+    try:
+        mcp3.start()
+        warm = mcp3.call("amiga_list", {"path": "SYS:"})
+        assert not warm.get("isError")
+
+        result_box = {}
+
+        def call_exec():
+            result_box["r"] = mcp3.call("amiga_exec", {"command": "Version"})
+
+        worker = threading.Thread(target=call_exec)
+        worker.start()
+        time.sleep(0.4)
+        fake3.drop_clients()
+        worker.join(timeout=30)
+        assert not worker.is_alive()
+        uncertain = result_box["r"]
+        assert uncertain.get("isError")
+        utext = uncertain["content"][0]["text"]
+        assert safety.ERR_UNCERTAIN in utext
+        assert safety.ERR_NOT_ATTEMPTED not in utext
+    finally:
+        mcp3.stop()
+        ctl3.close()
+        fake3.close()

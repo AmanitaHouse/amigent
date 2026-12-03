@@ -11,10 +11,12 @@ Versions follow [semver](https://semver.org). The number lives in
   uncertain completion when the request may already have been sent (including
   partial wire writes); hold that Amiga until `amigent.safety.resume(...)` in
   the same process. MCP tools raise on uncertain completion (including
-  `amiga_run`); machine labels keep the `UncertainCompletion` type. Monitor
-  notes to the Amiga are suppressed; tools outside the testing-compatible
-  server scope are refused. Default interactive reconnect behaviour is
-  unchanged when the switch is off and no hold is set.
+  `amiga_run`). Monitor notes to the Amiga are suppressed. Only the assessed
+  `TESTING_TOOLS` allowlist is offered; unlisted tools (including
+  `amiga_restart` and `amiga_follow`) are refused. MCP error text carries
+  stable markers `AMIGENT_TESTING_ERR=uncertain_completion|not_attempted|held|unsupported`.
+  Default interactive reconnect behaviour is unchanged when the switch is off
+  and no hold is set.
 - `AMIGENT_REQUIRE_TLS=1`: TLS with the pinned certificate or no connection.
   No plain dial, no `amigactld` fallback, no network sweep for a moved Amiga,
   no key on a plain line, and no plain hello read to explain a refused TLS

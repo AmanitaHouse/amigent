@@ -77,6 +77,7 @@ class FakeAmiga:
         self.pause_for = 0  # seconds asked for, not mixed into the clock
         self.pause_started = 0.0
         self.lock = threading.Lock()
+        self._conns: set[socket.socket] = set()
         self.listener = socket.socket()
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(("127.0.0.1", 0))
@@ -122,34 +123,56 @@ class FakeAmiga:
 
     def close(self):
         self.listener.close()
+        self.drop_clients()
+
+    def drop_clients(self) -> None:
+        """Close every accepted client socket (simulates mid-request link loss)."""
+        with self.lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     def _serve(self, conn):
-        conn.sendall(b"AMGT" + struct.pack(">HH", self.protocol, self.hello_flags))
-        if self.hello_flags & 4:
-            conn.settimeout(0.5)
-            try:
-                self.received.append(conn.recv(4096))
-            except OSError:
-                self.received.append(b"")
-            conn.close()
-            return
-        rd = conn.makefile("rb")
-        channel, me = False, {"client": None}
+        with self.lock:
+            self._conns.add(conn)
         try:
-            while len(head := rd.read(10)) == 10:
-                cmd, arg, x, y, w, h = struct.unpack(">BBHHHH", head)
-                self.counts[cmd] = self.counts.get(cmd, 0) + 1
-                if cmd == 20:
-                    channel = True
-                    conn.sendall(b"\0")
-                elif channel:
-                    conn.sendall(self._channel(rd, cmd, arg, x, y, w, h))
-                else:
-                    conn.sendall(self._screen(me, cmd, arg, x, y, w, h))
-        except OSError:
-            pass
+            conn.sendall(b"AMGT" + struct.pack(">HH", self.protocol, self.hello_flags))
+            if self.hello_flags & 4:
+                conn.settimeout(0.5)
+                try:
+                    self.received.append(conn.recv(4096))
+                except OSError:
+                    self.received.append(b"")
+                conn.close()
+                return
+            rd = conn.makefile("rb")
+            channel, me = False, {"client": None}
+            try:
+                while len(head := rd.read(10)) == 10:
+                    cmd, arg, x, y, w, h = struct.unpack(">BBHHHH", head)
+                    self.counts[cmd] = self.counts.get(cmd, 0) + 1
+                    if cmd == 20:
+                        channel = True
+                        conn.sendall(b"\0")
+                    elif channel:
+                        conn.sendall(self._channel(rd, cmd, arg, x, y, w, h))
+                    else:
+                        conn.sendall(self._screen(me, cmd, arg, x, y, w, h))
+            except OSError:
+                pass
+            finally:
+                conn.close()
         finally:
-            conn.close()
+            with self.lock:
+                self._conns.discard(conn)
 
     # command channel
 

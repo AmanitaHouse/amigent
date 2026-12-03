@@ -93,6 +93,35 @@ INSTRUCTIONS = """Amigent operates registered Amigas.
 READ_ONLY = safety.read_only()
 READ_ONLY_TOOLS = frozenset({"amiga_list", "amiga_screen_text", "amiga_tasks", "amiga_loaded",
                              "amiga_notes", "amiga_installs"})
+# Positive allowlist: operations assessed for AMIGENT_TESTING communications
+# behaviour (hold, no reconnect/repeat/fallback/follow-up). Not a write-safety
+# list — target writes that use the assessed command path remain listed.
+# Unlisted tools (including amiga_restart, amiga_power, amiga_follow, waits,
+# jobs, input, emulator/PiStorm/serial/Aminet/update/viewer/find) are refused.
+# Viewer/fleet/setup are separate processes and remain outside this hold.
+TESTING_TOOLS = frozenset({
+    "amiga_machines",
+    "amiga_exec",
+    "amiga_list",
+    "amiga_read_text",
+    "amiga_write_text",
+    "amiga_put",
+    "amiga_get",
+    "amiga_mkdir",
+    "amiga_move",
+    "amiga_delete",
+    "amiga_status",
+    "amiga_loaded",
+    "amiga_tasks",
+    "amiga_run",
+    "amiga_screen_text",
+    "amiga_screenshot",
+    "amiga_screens",
+    "amiga_notes",
+    "amiga_note",
+    "amiga_installs",
+    "amiga_link",
+})
 # MCP annotations are hints for the client, never the enforcement. Only the
 # read-only server gives them, where every tool it offers was audited to only look;
 # the default server makes no claim, so it stays as it was.
@@ -116,18 +145,27 @@ if READ_ONLY:
 
 
 class _Server(FastMCP):
-    """FastMCP that, read-only, lists and calls nothing outside READ_ONLY_TOOLS.
+    """FastMCP that lists and calls only what the active mode allows.
 
     Unregistered tools are unknown to FastMCP anyway; this holds at the door too,
     for anything that might get registered some other way."""
 
     async def list_tools(self):
         tools = await super().list_tools()
-        return [t for t in tools if not READ_ONLY or t.name in READ_ONLY_TOOLS]
+        if READ_ONLY:
+            tools = [t for t in tools if t.name in READ_ONLY_TOOLS]
+        if safety.testing():
+            tools = [t for t in tools if t.name in TESTING_TOOLS]
+        return tools
 
     async def call_tool(self, name: str, arguments: dict):
         if READ_ONLY and name not in READ_ONLY_TOOLS:
             raise ToolError(f"AMIGENT_READ_ONLY: {name} is not offered by this server")
+        if safety.testing() and name not in TESTING_TOOLS:
+            raise ToolError(
+                f"{safety.ERR_UNSUPPORTED} AMIGENT_TESTING: {name} is outside the "
+                "testing-compatible server scope"
+            )
         return await super().call_tool(name, arguments)
 
 
@@ -290,14 +328,6 @@ def _refused(fn):
 
 UNTARGETED = {"amiga_everywhere", "amiga_machines", "amiga_aminet_search", "amiga_aminet_readme", "amiga_update"}
 
-# Outside the testing-compatible amigent-server scope when AMIGENT_TESTING=1.
-# Enforced here; viewer/fleet/setup processes are separate and not covered.
-TESTING_UNSUPPORTED = {
-    "amiga_emulator", "amiga_pistorm", "amiga_serial_log", "amiga_power",
-    "amiga_update", "amiga_aminet_search", "amiga_aminet_readme", "amiga_aminet_install",
-    "amiga_find", "amiga_viewer",
-}
-
 
 def _tool_noted(*args, **kwargs):
     def register(name):
@@ -318,10 +348,10 @@ def _tool_noted(*args, **kwargs):
 
         @functools.wraps(fn)
         def run(*args, **kwargs):
-            if safety.testing() and fn.__name__ in TESTING_UNSUPPORTED:
+            if safety.testing() and fn.__name__ not in TESTING_TOOLS:
                 raise AmigaError(
-                    f"AMIGENT_TESTING: {fn.__name__} is outside the testing-compatible "
-                    "server scope"
+                    f"{safety.ERR_UNSUPPORTED} AMIGENT_TESTING: {fn.__name__} is outside "
+                    "the testing-compatible server scope"
                 )
             if not targeted:
                 return fn(*args, **kwargs)

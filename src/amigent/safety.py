@@ -30,6 +30,13 @@ from .roster import identity
 
 OFF = ("", "0", "false", "no", "off")
 
+# Stable machine-readable markers for MCP tool error text (survive JSON-RPC
+# serialisation; clients must not rely on Python exception types).
+ERR_UNCERTAIN = "AMIGENT_TESTING_ERR=uncertain_completion"
+ERR_NOT_ATTEMPTED = "AMIGENT_TESTING_ERR=not_attempted"
+ERR_HELD = "AMIGENT_TESTING_ERR=held"
+ERR_UNSUPPORTED = "AMIGENT_TESTING_ERR=unsupported"
+
 _lock = threading.Lock()
 _held: set[str] = set()  # Amigas that must not be contacted again until resume()
 
@@ -40,7 +47,9 @@ _NOT_COMMS = (
     "amigent_require_tls",
     "amigent_read_only",
     "amigent_testing: this amiga is held",
+    "amigent_testing_err=held",
     "amigent_testing is set and amigactld",
+    "amigent_testing_err=unsupported",
     "speaks protocol",
     "refused a command channel",
     "read_only",
@@ -83,8 +92,8 @@ def guard(host: str) -> None:
     """Refuse further target contact until resume() after a testing-mode loss."""
     if held(host):
         raise AmigaError(
-            "AMIGENT_TESTING: this Amiga is held after a communications loss; "
-            "call amigent.safety.resume(...) only after recovery is authorised"
+            f"{ERR_HELD} AMIGENT_TESTING: this Amiga is held after a communications "
+            "loss; call amigent.safety.resume(...) only after recovery is authorised"
         )
 
 
@@ -147,5 +156,9 @@ def fail_closed(host: str, original: BaseException, *, stage: str, sent: bool) -
         "operations on this Amiga."
     )
     if sent:
-        raise UncertainCompletion(f"AMIGENT_TESTING: uncertain completion {common}") from original
-    raise AmigaError(f"AMIGENT_TESTING: not attempted {common}") from original
+        raise UncertainCompletion(
+            f"{ERR_UNCERTAIN} AMIGENT_TESTING: uncertain completion {common}"
+        ) from original
+    raise AmigaError(
+        f"{ERR_NOT_ATTEMPTED} AMIGENT_TESTING: not attempted {common}"
+    ) from original

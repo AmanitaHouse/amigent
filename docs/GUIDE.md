@@ -922,17 +922,24 @@ or the close gadget ends it, C clears the log.
   **Hold lifecycle:** the hold is process-local (a restart clears it);
   ATestFramework must keep its own taint; other processes are outside this
   boundary unless separately controlled.
-  **Supported testing-mode scope:** command channel and screen-client paths
-  used by `amigent-server` (including `_with_ctl`, `_with_screen`, channel
-  `_one`/`pipeline`/`_request`, `Amigentd._retry`/`_once`, followers, and
-  `amiga_machines` greetings for held Amigas). Target-directed
-  `amigent-monitor` notes are suppressed under this switch (the host diary
-  still records). Tools outside that scope
-  (`amiga_emulator`, `amiga_pistorm`, `amiga_serial_log`, `amiga_power`,
-  `amiga_update`, Aminet tools, `amiga_find`, `amiga_viewer`) are **refused**
-  by the server while `AMIGENT_TESTING` is set. Separate processes
-  (`amigent-viewer`, `amigent-fleet`, `amigent-setup`) remain outside this
-  process's hold — keep them stopped during testing-compatible runs.
+  **Supported testing-mode tools** (positive allowlist; everything else is
+  refused, including `amiga_restart`, `amiga_power`, `amiga_follow`, waits,
+  jobs, input tools, emulator/PiStorm/serial/Aminet/update/viewer/find):
+  `amiga_machines`, `amiga_exec`, `amiga_list`, `amiga_read_text`,
+  `amiga_write_text`, `amiga_put`, `amiga_get`, `amiga_mkdir`, `amiga_move`,
+  `amiga_delete`, `amiga_status`, `amiga_loaded`, `amiga_tasks`, `amiga_run`,
+  `amiga_screen_text`, `amiga_screenshot`, `amiga_screens`, `amiga_notes`,
+  `amiga_note`, `amiga_installs`, `amiga_link`. That list is about
+  *communications* behaviour under hold — not target-write safety. Concurrent
+  followers and long-running wait/job/input paths are excluded until hold
+  enforcement across simultaneous activity is guaranteed. Target-directed
+  `amigent-monitor` notes are suppressed (host diary still records).
+  **MCP failure markers** (search tool error text; do not rely on Python
+  exception types after JSON-RPC): `AMIGENT_TESTING_ERR=uncertain_completion`,
+  `AMIGENT_TESTING_ERR=not_attempted`, `AMIGENT_TESTING_ERR=held`,
+  `AMIGENT_TESTING_ERR=unsupported`. Separate processes (`amigent-viewer`,
+  `amigent-fleet`, `amigent-setup`) remain outside this process's hold —
+  keep them stopped during testing-compatible runs.
   With the variable off and no hold, Amigent reconnects and follows up as
   before.
 - What `AMIGENT_REQUIRE_TLS` does not cover: the link to WinUAE's GDB server

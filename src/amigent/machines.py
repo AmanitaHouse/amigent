@@ -103,9 +103,10 @@ def _proves_key(candidate: str, key: str) -> bool:
 def relocate(host: str) -> str | None:
     """Sweep the network for this Amiga; returns and remembers its new address, if any.
 
-    Never under AMIGENT_REQUIRE_TLS: the sweep greets plain ports, and without
-    a pin it would hand our key to whoever answers there."""
-    if getattr(_busy, "on", False) or not host or safety.require_tls():  # no nesting either
+    Never under AMIGENT_REQUIRE_TLS or AMIGENT_TESTING: the sweep greets plain
+    ports, and without a pin it would hand our key to whoever answers there."""
+    # No nesting; AMIGENT_REQUIRE_TLS and AMIGENT_TESTING forbid the plain sweep.
+    if getattr(_busy, "on", False) or not host or safety.blocks_rediscovery():
         return None
     now = time.monotonic()
     with _lock:

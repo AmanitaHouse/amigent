@@ -133,7 +133,8 @@ def _dial(address: str, host: str, port: int, timeout: float,
             # Refused means the Amiga is up and the TLS port shut; an Amiga that is off
             # times out instead and costs no second try. The reason is read on the
             # plain port, so AMIGENT_REQUIRE_TLS goes without it.
-            if not safety.require_tls() and (why := _why_tls_refused(address, port)):
+            # AMIGENT_REQUIRE_TLS and AMIGENT_TESTING: no plain-port diagnostic contact.
+            if not safety.blocks_rediscovery() and (why := _why_tls_refused(address, port)):
                 raise TlsDown(why) from e
             raise
         try:
@@ -153,9 +154,10 @@ def connect(host: str, port: int, timeout: float) -> socket.socket:
 
     host is a name or an address. No answer there? One sweep of the local
     network, and the Amiga is picked up again at its new address; not under
-    AMIGENT_REQUIRE_TLS, where a failed TLS dial is the answer.
+    AMIGENT_REQUIRE_TLS or AMIGENT_TESTING, where a failed dial is the answer.
     """
     host = roster.identity(host)
+    safety.guard(host)
     address = roster.address(host)  # machines is only rung when the line stays dead
     try:
         return _dial(address, host, port, timeout)
@@ -164,7 +166,7 @@ def connect(host: str, port: int, timeout: float) -> socket.socket:
     except (OSError, ssl.SSLError):
         if not roster.is_id(host):
             raise  # a one-off address must never change the saved registry
-        if safety.require_tls():
+        if safety.blocks_rediscovery():
             raise
         moved = machines.relocate(host)
         if not moved or moved == address:

@@ -32,9 +32,13 @@ class AmigaCtl(VolumeFlush):
         self.banner = ""
 
     def connect(self) -> None:
+        safety.guard(self.host)
         self.close()
         if safety.require_tls():
             raise AmigaError("AMIGENT_REQUIRE_TLS is set and amigactld only speaks plain TCP; "
+                             "it was not contacted")
+        if safety.testing():
+            raise AmigaError("AMIGENT_TESTING is set and amigactld only speaks plain TCP; "
                              "it was not contacted")
         try:
             self._sock = socket.create_connection((address(self.host), self.port), self.timeout)

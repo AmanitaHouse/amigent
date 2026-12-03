@@ -839,6 +839,7 @@ settings and menu entries; see
 | `AMIGENT_TLS` | `auto` | `off` talks to `amigentd` unencrypted even with a certificate |
 | `AMIGENT_REQUIRE_TLS` | off | `1`: TLS with the pinned certificate or no connection at all, see [Security](#security) |
 | `AMIGENT_READ_ONLY` | off | `1`: the MCP server offers only tools that change nothing, see [Security](#security) |
+| `AMIGENT_TESTING` | off | `1`: no automatic reconnect, repeat, fallback or follow-up after a drop, see [Security](#security) |
 | `AMIGENT_GDB` | | `host:port` of WinUAE's GDB server, when not set as `"gdb"` in `amigas.json` |
 | `AMIGENT_WINUAE` | | WinUAE's program, when not set as `"winuae"` in `amigas.json` |
 | `AMIGENT_NO_UPDATE_CHECK` | | `1` stops looking for new releases (also `python -m amigent.update off`) |
@@ -902,6 +903,45 @@ or the close gadget ends it, C clears the log.
   hints: an AI app may act on them, and its tools have not all been audited
   for what a hint would claim. These tools do show the Amiga's file names,
   screen text and tasks to the AI.
+- `AMIGENT_TESTING=1` is for external test orchestrators that must not talk to
+  an Amiga again on their own after the link fails. With it set, a dropped
+  command or screen link does **not** reconnect, does **not** repeat the
+  request, does **not** fall back to `amigactld`, does **not** sweep the LAN
+  or read a plain-port hello to explain a refused TLS port, and does **not**
+  call `amiga_status` (or keep polling a follower) afterwards. The original
+  error is kept: if the request may already have reached the Amiga, the error
+  is an *uncertain completion* (`amigent.errors.UncertainCompletion`); if it
+  never left this PC, it says *not attempted*. MCP tools raise that error
+  (including `amiga_run`); they do not return an ordinary success string.
+  Ordinary daemon refusals and local validation errors are not treated as
+  communications loss. That Amiga is then **held** in this process until
+  `amigent.safety.resume(name)` (or `resume()` for every held Amiga) is called
+  after recovery is authorised. Clearing `AMIGENT_TESTING` does **not** clear
+  a hold. There is **no** MCP resume tool: a trusted host-side controller in
+  the same process calls `resume` after recovery verification.
+  **Hold lifecycle:** the hold is process-local (a restart clears it);
+  ATestFramework must keep its own taint; other processes are outside this
+  boundary unless separately controlled.
+  **Supported testing-mode tools** (positive allowlist; everything else is
+  refused, including `amiga_restart`, `amiga_power`, `amiga_follow`, waits,
+  jobs, input tools, emulator/PiStorm/serial/Aminet/update/viewer/find):
+  `amiga_machines`, `amiga_exec`, `amiga_list`, `amiga_read_text`,
+  `amiga_write_text`, `amiga_put`, `amiga_get`, `amiga_mkdir`, `amiga_move`,
+  `amiga_delete`, `amiga_status`, `amiga_loaded`, `amiga_tasks`, `amiga_run`,
+  `amiga_screen_text`, `amiga_screenshot`, `amiga_screens`, `amiga_notes`,
+  `amiga_note`, `amiga_installs`, `amiga_link`. That list is about
+  *communications* behaviour under hold — not target-write safety. Concurrent
+  followers and long-running wait/job/input paths are excluded until hold
+  enforcement across simultaneous activity is guaranteed. Target-directed
+  `amigent-monitor` notes are suppressed (host diary still records).
+  **MCP failure markers** (search tool error text; do not rely on Python
+  exception types after JSON-RPC): `AMIGENT_TESTING_ERR=uncertain_completion`,
+  `AMIGENT_TESTING_ERR=not_attempted`, `AMIGENT_TESTING_ERR=held`,
+  `AMIGENT_TESTING_ERR=unsupported`. Separate processes (`amigent-viewer`,
+  `amigent-fleet`, `amigent-setup`) remain outside this process's hold —
+  keep them stopped during testing-compatible runs.
+  With the variable off and no hold, Amigent reconnects and follows up as
+  before.
 - What `AMIGENT_REQUIRE_TLS` does not cover: the link to WinUAE's GDB server
   (`amiga_emulator`, `amiga_trace` on an emulator) is plain TCP on the PC;
   `amiga_pistorm` uses ssh and `amiga_serial_log` a local serial port. The

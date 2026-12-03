@@ -173,9 +173,78 @@ def test_output_limit_preserves_artefact_identity(monkeypatch):
         assert tempstore.ERR_OUTPUT_LIMIT in str(raised.value)
         assert "AMIGENT_EXEC_ARTEFACT=" in str(raised.value)
         assert "AMIGENT_EXEC_CLEANUP=" in str(raised.value)
+        # Oversize refuse retains owned evidence on the target mock.
+        assert any(p.endswith("/out") for p in fake.files)
     finally:
         chan.close()
         fake.close()
+
+
+@pytest.mark.parametrize("mode", ["off", "best"])
+def test_confined_exec_packing_matches_host_read(monkeypatch, mode, tmp_path):
+    """Confined body uses the same COMPRESS-aware path as classic EXEC/_read_blob."""
+    from amigent import pack
+
+    _volatile(monkeypatch)
+    fake = FakeAmiga()
+    fake.protocol = 5
+    fake.info = {
+        "exec_scratch": "1",
+        "deflate_fast": "20000",
+        "deflate_best": "9000",
+        "inflate": "20000",
+        "cpu": "68040",
+    }
+    fake.answers["Version"] = (0, "packed-out-" + ("x" * 200))
+    chan = AmigaChannel("127.0.0.1", fake.port, timeout=5, address="127.0.0.1")
+    chan.policy = pack.Policy("test", "127.0.0.1", mode=mode, path=tmp_path / "link.json")
+    try:
+        result = chan.exec("Version", timeout=5, scratch="RAM:amigent-tmp/")
+        assert result.rc == 0
+        assert result.output.startswith("packed-out-")
+        assert result.cleanup == tempstore.CLEANUP_REMOVED
+        if mode == "best":
+            assert chan.zlevel >= 1
+        else:
+            assert chan.zlevel == 0
+    finally:
+        chan.close()
+        fake.close()
+
+
+def test_put_admits_manual_request_limits(monkeypatch):
+    _volatile(monkeypatch)
+    monkeypatch.setenv("AMIGENT_EXEC_MAX_OUTPUT", "32")
+    monkeypatch.setenv("AMIGENT_EXEC_MAX_TIMEOUT", "10")
+    fake = FakeAmiga()
+    fake.info = {"exec_scratch": "1"}
+    chan = AmigaChannel("127.0.0.1", fake.port, timeout=2, address="127.0.0.1")
+    try:
+        chan.connect()
+        path = "RAM:amigent-tmp/amigent-abc-1/out"
+        with pytest.raises(AmigaError) as raised:
+            chan.pipeline([Request.exec("Version", timeout=5, out_path=path, max_output=64)])
+        assert tempstore.ERR_OUTPUT_LIMIT in str(raised.value)
+        with pytest.raises(AmigaError) as raised:
+            chan.pipeline([Request.exec("Version", timeout=60, out_path=path, max_output=16)])
+        assert tempstore.ERR_TIMEOUT_LIMIT in str(raised.value)
+        # Outside authorised root when ENV_SCRATCH is set.
+        with pytest.raises(AmigaError) as raised:
+            chan.pipeline([Request.exec(
+                "Version", timeout=5,
+                out_path="RAM:other/amigent-abc-1/out", max_output=16,
+            )])
+        assert tempstore.ERR_UNAUTHORISED in str(raised.value)
+    finally:
+        chan.close()
+        fake.close()
+
+
+def test_resource_safe_admission_refused():
+    assert tempstore.resource_safe_ready() is False
+    with pytest.raises(AmigaError) as raised:
+        tempstore.refuse_resource_safe_admission()
+    assert tempstore.ERR_CREQ3 in str(raised.value)
 
 
 def test_uncertain_completion_no_cleanup_traffic(monkeypatch):

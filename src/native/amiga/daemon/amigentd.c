@@ -4864,13 +4864,19 @@ static void free_run(struct run *r)
     FreeVec(r);
 }
 
-/* status, i32 return code, [u8 cleanup when confined], u32 length, output */
+/*
+ * status, i32 rc, u32 length, output[, u8 cleanup when confined].
+ * Output uses the same packing as READ/classic EXEC (z_send_file when COMPRESS).
+ * Confined cleanup is a trailing byte after a fully delivered body: dispose runs
+ * only once transmission of the capture succeeds. A failed send retains owned
+ * artefacts as evidence (ownership abandoned, files left).
+ */
 static BOOL send_output(struct link *l, struct run *r)
 {
-    UBYTE head[10], *chunk = AllocVec(CHUNK, MEMF_ANY), *body = NULL;
+    UBYTE head[9], *chunk = AllocVec(CHUNK, MEMF_ANY), clean;
     BPTR fh = Open(r->scratch.out, MODE_OLDFILE);
-    LONG n, err = 0, got;
-    ULONG size = 0, left;
+    LONG n, err = 0;
+    ULONG size = 0;
     BOOL alive;
 
     if (r->rc == -1 && r->err)
@@ -4885,7 +4891,11 @@ static BOOL send_output(struct link *l, struct run *r)
         if (r->confined && r->scratch.max_bytes && size > r->scratch.max_bytes) {
             Close(fh);
             FreeVec(chunk);
-            free_run(r);
+            /* Oversize: refuse the send; leave the capture for evidence. */
+            amigent_scratch_abandon(&r->scratch);
+            if (r->dir)
+                UnLock(r->dir);
+            FreeVec(r);
             return c_fail(l, 1, "output limit");
         }
     }
@@ -4893,49 +4903,17 @@ static BOOL send_output(struct link *l, struct run *r)
         if (fh)
             Close(fh);
         FreeVec(chunk);
-        free_run(r);
+        if (r->confined) {
+            /* Keep owned artefacts when the capture itself could not be read. */
+            amigent_scratch_abandon(&r->scratch);
+            if (r->dir)
+                UnLock(r->dir);
+            FreeVec(r);
+        } else
+            free_run(r);
         return c_fault(l, err);
     }
 
-    if (r->confined) {
-        /* Buffer the whole reply, dispose (DeleteFile result → cleanup byte), then send. */
-        if (size && !(body = AllocVec(size, MEMF_ANY))) {
-            Close(fh);
-            FreeVec(chunk);
-            free_run(r);
-            return c_fault(l, ERROR_NO_FREE_STORE);
-        }
-        got = size ? Read(fh, body, size) : 0;
-        Close(fh);
-        fh = 0;
-        if ((ULONG)got != size) {
-            FreeVec(body);
-            FreeVec(chunk);
-            free_run(r);
-            return c_fault(l, IoErr() ? IoErr() : ERROR_OBJECT_NOT_FOUND);
-        }
-        r->cleanup = (UBYTE)amigent_scratch_dispose(&r->scratch, amiga_delete_path,
-                                                     amiga_delete_path);
-        head[0] = 0;
-        be32(head + 1, r->rc);
-        head[5] = r->cleanup;
-        be32(head + 6, size);
-        alive = l_send(l, head, 10, IO_SECONDS);
-        left = size;
-        while (alive && left > 0) {
-            ULONG step = left > CHUNK ? CHUNK : left;
-            alive = l_send(l, body + (size - left), step, IO_SECONDS);
-            left -= step;
-        }
-        FreeVec(body);
-        FreeVec(chunk);
-        if (r->dir)
-            UnLock(r->dir);
-        FreeVec(r);
-        return alive;
-    }
-
-    /* Classic interactive path: stream, then owned delete (historical T: behaviour). */
     head[0] = 0;
     be32(head + 1, r->rc);
     be32(head + 5, size);
@@ -4950,6 +4928,27 @@ static BOOL send_output(struct link *l, struct run *r)
     if (fh)
         Close(fh);
     FreeVec(chunk);
+
+    if (r->confined) {
+        if (!alive) {
+            /* Progressive evidence: do not delete after a broken transfer. */
+            amigent_scratch_abandon(&r->scratch);
+            if (r->dir)
+                UnLock(r->dir);
+            FreeVec(r);
+            return FALSE;
+        }
+        clean = (UBYTE)amigent_scratch_dispose(&r->scratch, amiga_delete_path,
+                                               amiga_delete_path);
+        r->cleanup = clean;
+        alive = l_send(l, &clean, 1, IO_SECONDS);
+        if (r->dir)
+            UnLock(r->dir);
+        FreeVec(r);
+        return alive;
+    }
+
+    /* Classic interactive path: owned delete after the stream (historical T:). */
     free_run(r);
     return alive;
 }
@@ -5089,7 +5088,12 @@ static BOOL c_exec(struct link *l, UBYTE arg, UWORD len, UWORD dir_len, UWORD se
     }
     Forbid();
     if (!r->done) {
-        r->orphan = TRUE;  /* the runner frees it */
+        /*
+         * Orphan handover: channel gives up ownership of `r`. The runner still
+         * owns lifetime and, when it finishes, disposes only owned_* artefacts
+         * then FreeVec(r). Channel must not touch `r` after this point.
+         */
+        r->orphan = TRUE;
         if ((shell = FindTask(r->name)))
             Signal(shell, SIGBREAKF_CTRL_C);
     }
@@ -5097,7 +5101,7 @@ static BOOL c_exec(struct link *l, UBYTE arg, UWORD len, UWORD dir_len, UWORD se
     FreeSignal(r->sig);
     if (r->orphan)
         return quitting ? FALSE : c_fail(l, 2, "timeout");
-    /* send_output frees r (after owned delete / cleanup byte). */
+    /* send_output frees r (cleanup trailing byte after a successful confined body). */
     alive = send_output(l, r);
     return alive;
 }

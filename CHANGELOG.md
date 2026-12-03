@@ -10,12 +10,16 @@ Versions follow [semver](https://semver.org). The number lives in
   authorised `RAM:` root (`scratch=` / `AMIGENT_EXEC_SCRATCH`) plus
   `AMIGENT_EXEC_VOLATILE_OK=1`. Daemons advertise `exec_scratch=1`, check the
   RAM device is a ram-handler, and create an exclusive `…/amigent-<id>/out`
-  namespace; collisions abandon without deleting foreign objects. Cleanup comes
-  from the daemon DeleteFile result (cleanup byte on confined replies). Confined
-  EXEC needs a finite whole-second timeout; max bytes travel on the wire.
-  **C-REQ-3 residual:** capture may grow during the run
-  (`AMIGENT_EXEC_CREQ3=growth_during_run`) — not fully admission-safe yet.
-  Interactive T: EXEC unchanged. `arg=1` negotiation is enforced at `_put`.
+  namespace; collisions abandon without deleting foreign objects. Confined output
+  uses the same COMPRESS packing as classic EXEC; cleanup is a trailing wire
+  byte after a fully delivered body (delete only then; failed sends retain
+  evidence). `_put` enforces volatility, authorised root, timeout and
+  max_bytes limits for every confined request. Confined EXEC needs a finite
+  whole-second timeout; max bytes travel on the wire. **C-REQ-3 incomplete:**
+  SystemTags capture growth is not a hard runtime storage limit —
+  `tempstore.refuse_resource_safe_admission()` / `resource_safe_ready()` gate
+  resource-safe testing admission. Interactive T: EXEC unchanged. Area C must
+  not block independent ATestFramework work.
 - `amiga_baseline`: restricted SYSINFO/VOLUMES telemetry (target roster vs OS vs
   daemon identity, free RAM in bytes, mounted volumes) without EXEC, agent
   scans or update checks. Available under `AMIGENT_READ_ONLY` and

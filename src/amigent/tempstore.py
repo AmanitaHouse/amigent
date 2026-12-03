@@ -4,11 +4,13 @@ Confines AmiGent's own EXEC output-capture files to caller-authorised RAM:
 locations under an exclusive per-run namespace. Writes performed by the
 executed application itself remain outside this module.
 
-C-REQ-3 residual (admission blocker for unbounded EXEC): SystemTags capture
-still grows on the Amiga until the command finishes; the daemon can refuse to
-*send* oversized replies and the host admits finite timeouts/max sizes, but
-growth during the run is not stream-bounded. ATestFramework must not admit
-EXEC as fully C-REQ-3-satisfied until a stream-bounded capture exists.
+C-REQ-3 architectural blocker: SystemTags `SYS_Output` capture is a growing
+file for the whole command duration. Host timeouts, reply-size refusals and
+post-receive checks are *not* hard runtime storage limits. Confined EXEC is
+therefore incomplete for resource-safe testing admission; call
+`refuse_resource_safe_admission()` (or treat `resource_safe_ready()` as false)
+before any orchestrator admits EXEC as resource-bounded. ATestFramework work
+must not wait on Area C completion.
 """
 
 from __future__ import annotations
@@ -62,10 +64,10 @@ _seq = 0
 _token = f"{os.getpid():x}"
 
 CREQ3_NOTE = (
-    "C-REQ-3 residual: capture may grow on the Amiga for the whole command "
-    "duration (SystemTags file); only post-completion size and host allocation "
-    "are bounded. ATestFramework must not treat confined EXEC as fully "
-    "resource-bounded until stream capture exists."
+    "C-REQ-3 incomplete: SystemTags capture can grow for the whole command "
+    "duration; timeouts and size checks are not hard runtime storage limits. "
+    "Do not admit confined EXEC as resource-safe testing execution until a "
+    "genuinely bounded capture mechanism exists."
 )
 
 
@@ -294,3 +296,81 @@ def cleanup_from_wire(code: int) -> str:
 
 def max_bytes_payload(max_output: int) -> bytes:
     return struct.pack(">I", max(1, int(max_output)))
+
+
+def resource_safe_ready() -> bool:
+    """False until a stream-bounded capture replaces SystemTags file growth."""
+    return False
+
+
+def refuse_resource_safe_admission(*, purpose: str = "testing execution") -> None:
+    """Fail closed: confined EXEC is not resource-safe under C-REQ-3."""
+    raise AmigaError(
+        f"{ERR_CREQ3} confined EXEC is incomplete for resource-safe {purpose}; "
+        f"{CREQ3_NOTE}"
+    )
+
+
+def admit_exec_request(req, *, supports_scratch: bool, testing: bool) -> None:
+    """Admission policy at the common EXEC transmission boundary (`_put`).
+
+    Manually constructed `Request.exec(..., out_path=...)` calls cannot bypass
+    volatility attestation, authorised-root checks, payload length, timeout or
+    configured max-output limits.
+    """
+    if not (getattr(req, "arg", 0) & 1):
+        if testing:
+            raise AmigaError(
+                f"{ERR_MISSING} AMIGENT_TESTING refuses classic T: EXEC "
+                "capture; use AmigaChannel.exec with an authorised RAM: scratch root"
+            )
+        return
+
+    if not supports_scratch:
+        raise AmigaError(
+            f"{ERR_UNSUPPORTED} confined EXEC arg=1 refused: "
+            "daemon did not advertise exec_scratch=1"
+        )
+    if not volatile_confirmed():
+        raise AmigaError(
+            f"{ERR_VOLATILE} set {ENV_VOLATILE_OK}=1 after confirming the scratch "
+            "root is on the genuine RAM: ram-handler volume (do not redirect RAM:)"
+        )
+
+    y = int(getattr(req, "y", 0) or 0)
+    h = int(getattr(req, "h", 0) or 0)
+    w = int(getattr(req, "w", 0) or 0)
+    payload = getattr(req, "payload", b"") or b""
+    if h <= 0:
+        raise AmigaError(f"{ERR_UNAUTHORISED} confined EXEC missing capture path")
+    if len(payload) < y + h + 4:
+        raise AmigaError(
+            f"{ERR_UNAUTHORISED} confined EXEC payload truncated "
+            f"(need directory + path + max_bytes; got {len(payload)} bytes)"
+        )
+
+    scratch = payload[y:y + h].decode("iso-8859-1", errors="replace")
+    root = os.environ.get(ENV_SCRATCH, "").strip() or None
+    validate_artefact(scratch, root)
+
+    limit = bounds()
+    if not w:
+        raise AmigaError(
+            f"{ERR_TIMEOUT_LIMIT} confined EXEC requires a finite wire timeout"
+        )
+    cap = min(int(limit.max_timeout), WIRE_TIMEOUT_MAX)
+    if w > cap:
+        raise AmigaError(
+            f"{ERR_TIMEOUT_LIMIT} timeout {w}s exceeds admission limit {cap}s"
+        )
+
+    max_bytes = struct.unpack(">I", payload[y + h:y + h + 4])[0]
+    if max_bytes < 1:
+        raise AmigaError(
+            f"{ERR_OUTPUT_LIMIT} confined EXEC max_bytes must be at least 1"
+        )
+    if max_bytes > limit.max_output:
+        raise AmigaError(
+            f"{ERR_OUTPUT_LIMIT} confined EXEC max_bytes {max_bytes} exceeds "
+            f"configured limit {limit.max_output}"
+        )

@@ -460,11 +460,14 @@ def _read_exec(ch) -> ExecResult:
 
 
 def _read_exec_confined(ch) -> ExecResult:
-    """Confined EXEC: i32 rc, u8 cleanup, u32 length, output."""
+    """Confined EXEC: i32 rc, u32 length, output (packed like classic), then u8 cleanup.
+
+    Cleanup trails a fully delivered body so DeleteFile can follow transmission.
+    """
     from . import tempstore
     rc = struct.unpack(">i", ch._exact(4))[0]
-    cleanup_code = ch._exact(1)[0]
     output = _read_blob(ch).decode(ENCODING)
+    cleanup_code = ch._exact(1)[0]
     return ExecResult(rc, output, cleanup=tempstore.cleanup_from_wire(cleanup_code))
 
 
@@ -633,29 +636,12 @@ class AmigaChannel(VolumeFlush):
         self._allow(req.cmd)
         if req.cmd == EXEC:
             from . import tempstore
-            if req.arg & 1:
-                # Capability + path policy at the common transmission boundary.
-                if not self.supports_exec_scratch():
-                    raise AmigaError(
-                        f"{tempstore.ERR_UNSUPPORTED} confined EXEC arg=1 refused: "
-                        "daemon did not advertise exec_scratch=1"
-                    )
-                scratch = req.payload[req.y:req.y + req.h].decode(ENCODING)
-                tempstore.validate_artefact(scratch)
-                if not req.w:
-                    raise AmigaError(
-                        f"{tempstore.ERR_TIMEOUT_LIMIT} confined EXEC requires "
-                        "a finite wire timeout"
-                    )
-                if len(req.payload) < req.y + req.h + 4:
-                    raise AmigaError(
-                        f"{tempstore.ERR_UNAUTHORISED} confined EXEC missing max_bytes"
-                    )
-            elif safety.testing():
-                raise AmigaError(
-                    f"{tempstore.ERR_MISSING} AMIGENT_TESTING refuses classic T: EXEC "
-                    "capture; use AmigaChannel.exec with an authorised RAM: scratch root"
-                )
+            # Every EXEC — including manually built Request.exec — hits admission here.
+            tempstore.admit_exec_request(
+                req,
+                supports_scratch=self.supports_exec_scratch(),
+                testing=safety.testing(),
+            )
         raw = req.path.encode(ENCODING)
         arg, w, h, payload = req.arg, req.w, req.h, req.payload
         if (req.cmd == WRITE and len(payload) >= PACK_WRITE_MIN and self.policy

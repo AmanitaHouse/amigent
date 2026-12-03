@@ -157,6 +157,7 @@ class FakeAmiga:
                 return
             rd = conn.makefile("rb")
             channel, me = False, {"client": None}
+            pack_level = 0
             try:
                 while len(head := rd.read(10)) == 10:
                     cmd, arg, x, y, w, h = struct.unpack(">BBHHHH", head)
@@ -164,8 +165,11 @@ class FakeAmiga:
                     if cmd == 20:
                         channel = True
                         conn.sendall(b"\0")
+                    elif channel and cmd == 34:  # COMPRESS
+                        pack_level = max(0, min(int(arg), 2))
+                        conn.sendall(b"\0")
                     elif channel:
-                        conn.sendall(self._channel(rd, cmd, arg, x, y, w, h))
+                        conn.sendall(self._channel(rd, cmd, arg, x, y, w, h, pack_level))
                     else:
                         conn.sendall(self._screen(me, cmd, arg, x, y, w, h))
             except OSError:
@@ -188,14 +192,32 @@ class FakeAmiga:
         return bytes([status]) + struct.pack(">H", len(raw)) + raw
 
     @staticmethod
-    def text(body: str) -> bytes:
-        raw = body.encode("iso-8859-1")
-        return b"\0" + struct.pack(">I", len(raw)) + raw
+    def pack_body(data: bytes, level: int) -> bytes:
+        """u32 unpacked length, then raw bytes or deflate frames (COMPRESS)."""
+        head = struct.pack(">I", len(data))
+        if not level:
+            return head + data
+        packer = zlib.compressobj(level, zlib.DEFLATED, -15)
+        frames = bytearray()
+        step = 1000
+        for at in range(0, max(len(data), 1), step):
+            part = packer.compress(data[at:at + step])
+            if part:
+                frames += struct.pack(">I", len(part)) + part
+        tail = packer.flush()
+        frames += struct.pack(">I", len(tail)) + tail + b"\0\0\0\0"
+        return head + bytes(frames)
 
-    def _exec_reply(self, arg: int, rc: int, out: bytes, out_path: str | None, ns: str | None):
-        """Classic: i32+u32+data. Confined: i32+cleanup+u32+data; delete only owned."""
-        cleanup = 1  # removed
+    def text(self, body: str, pack_level: int = 0) -> bytes:
+        raw = body.encode("iso-8859-1")
+        return b"\0" + self.pack_body(raw, pack_level)
+
+    def _exec_reply(self, arg: int, rc: int, out: bytes, out_path: str | None,
+                    ns: str | None, pack_level: int = 0):
+        """Classic: i32+u32+data. Confined: i32+u32+data+cleanup after post-send delete."""
+        body = struct.pack(">i", rc) + self.pack_body(out, pack_level)
         if arg & 1:
+            cleanup = 1  # removed
             with self.lock:
                 if out_path and out_path in self._owned_exec:
                     self.files.pop(out_path, None)
@@ -206,10 +228,10 @@ class FakeAmiga:
                 else:
                     cleanup = 0
                 self._owned_exec.clear()
-            return self.ok(struct.pack(">iBI", rc, cleanup, len(out)) + out)
-        return self.ok(struct.pack(">iI", rc, len(out)) + out)
+            return self.ok(body + bytes([cleanup]))
+        return self.ok(body)
 
-    def _channel(self, rd, cmd, arg, x, y, w, h) -> bytes:
+    def _channel(self, rd, cmd, arg, x, y, w, h, pack_level: int = 0) -> bytes:
         if cmd == 19 and self.protocol >= 4:  # x is seconds here, no path follows
             self.set_pause(x)
             return self.ok()
@@ -224,6 +246,7 @@ class FakeAmiga:
                 time.sleep(self.exec_delay)
             out_path = None
             ns = None
+            max_bytes = 0
             if arg & 1:
                 out_path = scratch.decode("iso-8859-1")
                 max_bytes = struct.unpack(">I", max_raw)[0] if len(max_raw) == 4 else 0
@@ -249,25 +272,29 @@ class FakeAmiga:
             if copy and path not in self.answers:
                 src, dst = copy.groups()
                 if src not in self.files or not self._exists_dir(self.parent(dst)):
-                    body = struct.pack(">iI", 20, 0)
-                    return self.ok(body if not (arg & 1) else struct.pack(">iBI", 20, 1, 0))
+                    # Confined empty failure: still trailing cleanup after body.
+                    empty = struct.pack(">i", 20) + self.pack_body(b"", pack_level)
+                    if arg & 1:
+                        with self.lock:
+                            self.files.pop(out_path, None)
+                            self.dirs.discard(ns)
+                            self._owned_exec.clear()
+                        return self.ok(empty + bytes([1]))
+                    return self.ok(empty)
                 with self.lock:
                     self.files[dst] = self.files[src]
-                return self._exec_reply(arg, 0, b"", out_path, ns)
+                return self._exec_reply(arg, 0, b"", out_path, ns, pack_level)
             rc, text = self.answers.get(path, (0, f"ran {path} in {where.decode() or '-'}"))
             out = text.encode("iso-8859-1")
             if arg & 1 and max_bytes and len(out) > max_bytes:
-                # Oversize: dispose owned artefacts only; do not send the body.
-                with self.lock:
-                    self.files.pop(out_path, None)
-                    self.dirs.discard(ns)
+                # Oversize: refuse send; retain owned artefacts as evidence.
                 return self.fail("output limit")
-            return self._exec_reply(arg, rc, out, out_path, ns)
+            return self._exec_reply(arg, rc, out, out_path, ns, pack_level)
         if cmd == 22:
             if path not in self.files:
                 return self.fail("Objekt nicht gefunden", 1)
             data = self.files[path]
-            return self.ok(struct.pack(">I", len(data)) + data)
+            return self.ok(self.pack_body(data, pack_level))
         if cmd == 23:
             data = rd.read(w << 16 | h)
             if not self._exists_dir(self.parent(path)) or path in self.dirs:
@@ -279,7 +306,7 @@ class FakeAmiga:
                 self.stamps[path] = time.strftime("%Y-%m-%d %H:%M:%S")
             return self.ok()
         if cmd in (24, 25):
-            return self._dir(path, cmd == 25)
+            return self._dir(path, cmd == 25, pack_level)
         if cmd == 26:
             if self.files.pop(path, None) is None:
                 return self.fail("Objekt nicht gefunden")
@@ -307,20 +334,26 @@ class FakeAmiga:
             return self.ok(struct.pack(">I", zlib.crc32(self.files[path])))
         if cmd == 30:
             extra = "".join(f"{k}={v}\n" for k, v in self.info.items())
-            return self.text(f"chip_free=100\nkickstart=47.115\nscreen_paused={self.pause_left()}\n{extra}")
+            return self.text(
+                f"chip_free=100\nkickstart=47.115\nscreen_paused={self.pause_left()}\n{extra}",
+                pack_level,
+            )
         if cmd == 48 and self.protocol >= 6:
-            return self._emu68(arg, path.encode("iso-8859-1"))
+            return self._emu68(arg, path.encode("iso-8859-1"), pack_level)
         if cmd == 38 and self.protocol >= 6:
-            return self.text("".join(line + "\n" for line in self.loaded))
+            return self.text("".join(line + "\n" for line in self.loaded), pack_level)
         if cmd == 31:
-            return self.text("".join(v + "\n" for v in self.volume_lines or ["RAM Disk:\t10\t20\t30\t512"]))
+            return self.text(
+                "".join(v + "\n" for v in self.volume_lines or ["RAM Disk:\t10\t20\t30\t512"]),
+                pack_level,
+            )
         if cmd == 6:
             return b"\0"
         return self.fail("not on a command channel")
 
-    def _emu68(self, arg: int, raw: bytes) -> bytes:
+    def _emu68(self, arg: int, raw: bytes, pack_level: int = 0) -> bytes:
         if self.emu68 is None:
-            return self.text("emu68=0\n")
+            return self.text("emu68=0\n", pack_level)
         if arg == 1:
             items = [struct.unpack(">III", raw[i:i + 12]) for i in range(0, len(raw) - 11, 12)]
             self.emu68_sets.append(items)
@@ -335,16 +368,17 @@ class FakeAmiga:
                 f"jit_sfthresh={r[0xEA]}\njitctrl={r[0xEB]:08x}\njit_cmiss=500\njitctrl2={r[0x1E0]:08x}\n")
         if arg == 0:
             body += "".join(f"{k}={v}\n" for k, v in self.emu68_lines.items())
-        return self.text(body)
+        return self.text(body, pack_level)
 
-    def _dir(self, path: str, stat: bool) -> bytes:
+    def _dir(self, path: str, stat: bool, pack_level: int = 0) -> bytes:
         clean = path.rstrip("/") if not path.endswith(":") else path
         if stat:
             if clean in self.files:
                 return self.text(self._line("FILE", clean.rsplit("/", 1)[-1].split(":")[-1],
-                                            len(self.files[clean]), self.stamps.get(clean, "2026-11-02 10:00:00")))
+                                            len(self.files[clean]), self.stamps.get(clean, "2026-11-02 10:00:00")),
+                                 pack_level)
             if self._exists_dir(clean):
-                return self.text(self._line("DIR", clean.rsplit("/", 1)[-1], 0))
+                return self.text(self._line("DIR", clean.rsplit("/", 1)[-1], 0), pack_level)
             return self.fail("Objekt nicht gefunden")
         if not self._exists_dir(clean):
             return self.fail("Objekt nicht gefunden")
@@ -356,7 +390,7 @@ class FakeAmiga:
             if self.parent(f) == clean:
                 lines.append(self._line("FILE", f.rsplit("/", 1)[-1].split(":")[-1], len(data),
                                         self.stamps.get(f, "2026-11-02 10:00:00")))
-        return self.text("".join(lines))
+        return self.text("".join(lines), pack_level)
 
     # screen client
 

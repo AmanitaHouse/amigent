@@ -23,9 +23,9 @@ OS_KEYS = (
 
 # Daemon / protocol capability hints present on SYSINFO (not OS identity).
 DAEMON_SYSINFO_KEYS = (
-    "self", "daemon_uptime", "note", "text", "debug", "readfrom", "loaded", "poke",
-    "probe", "emu68", "zz9000", "screen_paused", "last_alert", "last_alert_where",
-    "execbase", "deflate_fast", "deflate_best", "inflate",
+    "self", "daemon_uptime", "note", "text", "debug", "readfrom", "exec_scratch",
+    "loaded", "poke", "probe", "emu68", "zz9000", "screen_paused", "last_alert",
+    "last_alert_where", "execbase", "deflate_fast", "deflate_best", "inflate",
 )
 
 # Amiga uptime is target runtime, not daemon identity.
@@ -121,13 +121,20 @@ def build_report(*, host_id: str, host_name: str, host_address: str,
         unavailable.append("daemon.protocol")
     else:
         daemon["protocol"] = protocol
-    # Path (self) and protocol are not the installed amigentd binary revision.
+    # Path (self), protocol and capability flags are not the binary revision.
     unavailable.append("daemon.revision")
     daemon["revision"] = {
         "status": "unavailable",
-        "note": "Neither SYSINFO self= (install path) nor the handshake protocol "
-                "number identifies the daemon binary revision.",
+        "note": "Neither SYSINFO self= (install path), the handshake protocol "
+                "number, nor capability flags such as exec_scratch=1 identify "
+                "the daemon binary revision.",
     }
+    if "exec_scratch" in daemon_fields:
+        daemon["exec_scratch"] = daemon_fields.get("exec_scratch")
+        daemon["exec_scratch_note"] = (
+            "SYSINFO capability only; not proof of daemon revision or that RAM: "
+            "is unreassigned on this boot."
+        )
 
     side_effects = [
         "Wire scope for this tool: command-channel open (hello/auth/CMD_CHANNEL), "

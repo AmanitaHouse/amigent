@@ -184,8 +184,21 @@ class AmigaCtl(VolumeFlush):
 
     # commands
 
-    def exec(self, command: str, cd: str | None = None, timeout: float | None = None) -> ExecResult:
-        """Run synchronously. The daemon is single-tasking here: everyone waits till it returns."""
+    def exec(self, command: str, cd: str | None = None, timeout: float | None = None,
+             scratch: str | None = None) -> ExecResult:
+        """Run synchronously. The daemon is single-tasking here: everyone waits till it returns.
+
+        Confined RAM: capture is not available through amigactld; testing-compatible
+        callers that need scratch must use an amigentd channel with exec_scratch=1.
+        """
+        from . import safety, tempstore
+
+        planned = tempstore.plan(scratch, require=safety.testing())
+        if planned is not None:
+            raise AmigaError(
+                f"{tempstore.ERR_UNSUPPORTED} amigactld cannot confine EXEC "
+                "capture under RAM:; use amigentd with exec_scratch=1"
+            )
         prefix = f"CD={cd} " if cd else ""
         info, data = self._binary(f"EXEC {prefix}{command}", timeout)
         return ExecResult(int(info.split("=", 1)[1]), data.decode(ENCODING))

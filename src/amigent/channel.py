@@ -416,8 +416,19 @@ class Request:
                    read=lambda ch: parse_tree(_read_text(ch)), wait=wait)
 
     @classmethod
-    def exec(cls, command: str, cd: str | None = None, timeout: float | None = None) -> "Request":
+    def exec(cls, command: str, cd: str | None = None, timeout: float | None = None,
+             out_path: str | None = None, max_output: int | None = None) -> "Request":
         where = (cd or "").encode(ENCODING)
+        if out_path:
+            from . import tempstore
+            # Confined EXEC: finite whole-second timeout required; payload ends
+            # with big-endian max capture bytes.
+            seconds = int(timeout) if timeout else 0
+            scratch = out_path.encode(ENCODING)
+            maxb = tempstore.max_bytes_payload(max_output or tempstore.DEFAULT_MAX_OUTPUT)
+            return cls(EXEC, command, 1, len(where), seconds, len(scratch),
+                       where + scratch + maxb, read=_read_exec_confined,
+                       wait=(seconds + 10) if seconds else 0.0)
         seconds = min(int(timeout), 0xFFFF) if timeout else 0
         return cls(EXEC, command, 0, len(where), seconds, 0, where, read=_read_exec,
                    wait=(timeout + 10) if timeout else 0.0)
@@ -448,6 +459,41 @@ def _read_exec(ch) -> ExecResult:
     return ExecResult(rc, _read_blob(ch).decode(ENCODING))
 
 
+def _read_exec_confined(ch) -> ExecResult:
+    """Confined EXEC: i32 rc, u32 length, output (packed like classic), then u8 cleanup.
+
+    Cleanup trails a fully delivered body so DeleteFile can follow transmission.
+    """
+    from . import tempstore
+    rc = struct.unpack(">i", ch._exact(4))[0]
+    output = _read_blob(ch).decode(ENCODING)
+    cleanup_code = ch._exact(1)[0]
+    return ExecResult(rc, output, cleanup=tempstore.cleanup_from_wire(cleanup_code))
+
+
+def exec_scratch_supported(info: dict | None) -> bool:
+    """True when SYSINFO advertises confined EXEC capture (exec_scratch=1).
+
+    A capability flag is not proof of the installed daemon binary revision.
+    """
+    return isinstance(info, dict) and str(info.get("exec_scratch", "")).strip() == "1"
+
+
+def _perform_exec(ctl, req: Request):
+    """amigactld / non-pipeline EXEC; confined arg=1 only on AmigaChannel."""
+    if req.arg & 1:
+        backend = getattr(ctl, "backend", ctl)
+        if not hasattr(backend, "_one"):
+            from . import tempstore
+            raise AmigaError(
+                f"{tempstore.ERR_UNSUPPORTED} confined EXEC needs amigentd "
+                "with exec_scratch=1"
+            )
+        return backend._one(req)
+    cd = req.payload.decode(ENCODING) or None
+    return ctl.exec(req.path, cd, req.w or None)
+
+
 def perform(ctl, requests: list[Request]) -> list:
     """Requests as one pipelined batch where the backend can, one by one where it can't.
 
@@ -457,7 +503,7 @@ def perform(ctl, requests: list[Request]) -> list:
     if isinstance(backend, AmigaChannel):
         return backend.pipeline(requests)
     calls = {
-        EXEC: lambda r: ctl.exec(r.path, r.payload.decode(ENCODING) or None, r.w or None),
+        EXEC: lambda r: _perform_exec(ctl, r),
         WRITE: lambda r: ctl.write_file(r.path, r.payload, append=bool(r.arg)),
         READ: lambda r: ctl.read_file(r.path),
         STAT: lambda r: ctl.stat(r.path),
@@ -494,6 +540,7 @@ class AmigaChannel(VolumeFlush):
         self.zlevel = 0  # what COMPRESS last set on this connection
         self._asked = 0.0  # when the request whose answer comes next went out
         self._audio_opcode = 0
+        self._exec_scratch: bool | None = None  # SYSINFO exec_scratch=1 when known
 
     # link
 
@@ -533,6 +580,7 @@ class AmigaChannel(VolumeFlush):
             self.zlevel = 0
             self._notes = self._read_from = None  # a new amigentd may answer now
             self._audio_opcode = 0
+            self._exec_scratch = None
             if self.protocol >= PACK_PROTOCOL:
                 if self.policy is None:
                     self.policy = pack.policy_for(self.host)
@@ -586,6 +634,14 @@ class AmigaChannel(VolumeFlush):
     def _put(self, req: Request) -> None:
         """Fire one request at the Amiga without waiting for its answer."""
         self._allow(req.cmd)
+        if req.cmd == EXEC:
+            from . import tempstore
+            # Every EXEC — including manually built Request.exec — hits admission here.
+            tempstore.admit_exec_request(
+                req,
+                supports_scratch=self.supports_exec_scratch(),
+                testing=safety.testing(),
+            )
         raw = req.path.encode(ENCODING)
         arg, w, h, payload = req.arg, req.w, req.h, req.payload
         if (req.cmd == WRITE and len(payload) >= PACK_WRITE_MIN and self.policy
@@ -829,14 +885,104 @@ class AmigaChannel(VolumeFlush):
 
     # commands
 
-    def exec(self, command: str, cd: str | None = None, timeout: float | None = None) -> ExecResult:
-        """Run a command line; other channels and the screen stay usable meanwhile."""
-        return self._one(Request.exec(command, cd, timeout))
+    def supports_exec_scratch(self) -> bool:
+        """Whether this connection's daemon can place EXEC capture under RAM:."""
+        if self._exec_scratch is None:
+            self.sysinfo()
+        return bool(self._exec_scratch)
+
+    def exec(self, command: str, cd: str | None = None, timeout: float | None = None,
+             scratch: str | None = None) -> ExecResult:
+        """Run a command line; other channels and the screen stay usable meanwhile.
+
+        When AMIGENT_TESTING is on, capture must use an authorised RAM: scratch
+        root (scratch= or AMIGENT_EXEC_SCRATCH) with AMIGENT_EXEC_VOLATILE_OK=1.
+        Unsupported daemons fail closed; classic T: is never a silent fallback.
+        Outside testing, omitting scratch keeps interactive T: behaviour.
+        """
+        from . import tempstore
+        from .errors import UncertainCompletion
+
+        require = safety.testing()
+        planned = tempstore.plan(scratch, require=require)
+        if planned is None:
+            return self._one(Request.exec(command, cd, timeout))
+
+        if not self.supports_exec_scratch():
+            raise AmigaError(
+                f"{tempstore.ERR_UNSUPPORTED} amigentd does not advertise "
+                "exec_scratch=1; testing-compatible EXEC refuses the classic T: "
+                "capture path"
+            )
+        seconds = tempstore.admit_confined_timeout(timeout, planned.bounds.max_timeout)
+        artefact = planned.artefact
+        try:
+            result = self._one(Request.exec(
+                command, cd, seconds, out_path=artefact,
+                max_output=planned.bounds.max_output,
+            ))
+        except UncertainCompletion as e:
+            raise UncertainCompletion(
+                tempstore.annotate(str(e), artefact=artefact,
+                                   cleanup=tempstore.CLEANUP_UNCERTAIN),
+                e.code,
+            ) from e
+        except AmigaError as e:
+            msg = str(e)
+            # Local validation / daemon refusals stay AmigaError, not uncertain.
+            if e.code == 2:  # timeout: runner may still hold artefacts
+                raise AmigaError(
+                    tempstore.annotate(msg, artefact=artefact,
+                                       cleanup=tempstore.CLEANUP_UNCERTAIN),
+                    e.code,
+                ) from e
+            if "output limit" in msg.lower():
+                raise AmigaError(
+                    tempstore.annotate(
+                        f"{tempstore.ERR_OUTPUT_LIMIT} {msg}",
+                        artefact=artefact,
+                        cleanup=tempstore.CLEANUP_UNCERTAIN,
+                    ),
+                    e.code,
+                ) from e
+            if "exist" in msg.lower() or e.code == 203:
+                raise AmigaError(
+                    tempstore.annotate(
+                        f"{tempstore.ERR_COLLISION} {msg}",
+                        artefact=artefact,
+                        cleanup=tempstore.CLEANUP_RETAINED,
+                    ),
+                    e.code,
+                ) from e
+            if any(m in msg for m in (
+                tempstore.ERR_UNAUTHORISED, tempstore.ERR_UNSUPPORTED,
+                tempstore.ERR_MISSING, tempstore.ERR_VOLATILE,
+                tempstore.ERR_TIMEOUT_LIMIT,
+            )):
+                raise
+            raise AmigaError(
+                tempstore.annotate(msg, artefact=artefact,
+                                   cleanup=tempstore.CLEANUP_UNCERTAIN),
+                e.code,
+            ) from e
+        # Prefer daemon-reported cleanup; never invent "removed" without it.
+        cleanup = result.cleanup or tempstore.CLEANUP_UNCERTAIN
+        try:
+            tempstore.enforce_output(
+                result.output, planned.bounds.max_output, artefact=artefact
+            )
+        except AmigaError:
+            raise
+        result.artefact = artefact
+        result.cleanup = cleanup
+        return result
 
     # system state
 
     def sysinfo(self) -> dict:
-        return dict(line.split("=", 1) for line in self._text(SYSINFO) if "=" in line)
+        info = dict(line.split("=", 1) for line in self._text(SYSINFO) if "=" in line)
+        self._exec_scratch = exec_scratch_supported(info)
+        return info
 
     def pause_screen(self, seconds: int) -> int:
         """Stop amigentd reading the screen for seconds, 0 to go on; the seconds left after.

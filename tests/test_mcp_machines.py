@@ -38,7 +38,7 @@ class MemoryCommands:
         self.barrier = None
         self.fail = False
 
-    def exec(self, command, cd='', timeout=30):
+    def exec(self, command, cd='', timeout=30, scratch=None):
         if self.barrier:
             self.barrier.wait(3)
         if self.fail:

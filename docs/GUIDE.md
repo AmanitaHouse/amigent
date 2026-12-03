@@ -840,6 +840,10 @@ settings and menu entries; see
 | `AMIGENT_REQUIRE_TLS` | off | `1`: TLS with the pinned certificate or no connection at all, see [Security](#security) |
 | `AMIGENT_READ_ONLY` | off | `1`: the MCP server offers only tools that change nothing, see [Security](#security) |
 | `AMIGENT_TESTING` | off | `1`: no automatic reconnect, repeat, fallback or follow-up after a drop, see [Security](#security) |
+| `AMIGENT_EXEC_SCRATCH` | unset | Authorised `RAM:` root for AmiGent-managed EXEC capture (for example `RAM:amigent-tmp/`) |
+| `AMIGENT_EXEC_VOLATILE_OK` | unset | Operator attestation that the scratch root is on genuine volatile `RAM:` (ram-handler); required for confined EXEC |
+| `AMIGENT_EXEC_MAX_TIMEOUT` | `120` | Admission clamp for confined EXEC duration (whole seconds; unlimited/None refused) |
+| `AMIGENT_EXEC_MAX_OUTPUT` | `262144` | Host/wire admission clamp for capture size (bytes). Not a hard runtime storage limit during SystemTags capture (C-REQ-3 incomplete) |
 | `AMIGENT_GDB` | | `host:port` of WinUAE's GDB server, when not set as `"gdb"` in `amigas.json` |
 | `AMIGENT_WINUAE` | | WinUAE's program, when not set as `"winuae"` in `amigas.json` |
 | `AMIGENT_NO_UPDATE_CHECK` | | `1` stops looking for new releases (also `python -m amigent.update off`) |
@@ -943,6 +947,18 @@ or the close gadget ends it, C clears the log.
   `AMIGENT_TESTING_ERR=unsupported`. Separate processes (`amigent-viewer`,
   `amigent-fleet`, `amigent-setup`) remain outside this process's hold —
   keep them stopped during testing-compatible runs.
+  **Controlled EXEC scratch:** with testing on, AmiGent-managed capture files
+  must use an authorised `RAM:` root (`amiga_exec(..., scratch=)` or
+  `AMIGENT_EXEC_SCRATCH`) plus `AMIGENT_EXEC_VOLATILE_OK=1`. The daemon must
+  advertise `exec_scratch=1`; older amigentd builds and `amigactld` fail closed
+  — there is no silent fallback to `T:`. Owned names look like
+  `RAM:…/amigent-<token>-<n>/out`. Cleanup is reported only after a fully
+  delivered body (`AMIGENT_EXEC_CLEANUP=removed|uncertain|retained`); timeout or
+  communications loss report `CLEANUP=uncertain` and do not invent target
+  cleanup. Confined EXEC is **not** resource-safe under C-REQ-3
+  (`tempstore.refuse_resource_safe_admission()`); SystemTags capture can still
+  grow for the command duration. Writes made by the program you run are not
+  confined by this switch. Live `Assign` of `RAM:` is not verified here.
   With the variable off and no hold, Amigent reconnects and follows up as
   before.
 - What `AMIGENT_REQUIRE_TLS` does not cover: the link to WinUAE's GDB server

@@ -472,7 +472,7 @@ else.
 
 | nr | command | arg | fields | payload | success returns |
 |---|---|---|---|---|---|
-| 21 | EXEC | | x = command length, y = directory length, w = timeout in seconds, 0 = none | command, directory | `i32 return code`, `u32 length`, output |
+| 21 | EXEC | 0 = classic `T:` capture; 1 = confined `RAM:…/amigent-<id>/out` (`exec_scratch=1`) | x = command length, y = directory length, w = timeout seconds (**required ≥ 1** when arg=1); when arg=1, h = capture-path length | command, directory[, capture path, `u32` max bytes] | classic: `i32 rc`, `u32 length`, output; confined: `i32 rc`, `u32 length`, output, then `u8 cleanup` (cleanup only after a fully delivered body) |
 | 22 | READ | 1 = from w/h (1.3.0, `readfrom=1` in SYSINFO) | x = path length, w/h = first byte high/low | path | `u32 size` (what follows), data |
 | 23 | WRITE | 1 = append | x = path length, w/h = size high/low | path, data | |
 | 24 | DIR | | x = path length | path | text |
@@ -527,22 +527,38 @@ Text is `u32 length`, then Latin-1 lines ending in a line feed, fields
 separated by tabs.
 
 - EXEC runs the line like a Shell would, through `SystemTags` in a process of
-  its own, with input from `NIL:` and output and errors collected in a file in
-  `T:`, which goes away afterwards. The command finds programs along the
-  command path of the Shell that started amigentd (`Path`), so `rx` and the
-  like work. Started from Workbench it takes the path of the Workbench process
-  (the Shell that ran `LoadWB`); if that has none, `SYS:Utilities`, `SYS:Rexxc`,
-  `SYS:System`, `S:`, `SYS:Prefs`, `SYS:WBStartup`, `SYS:Tools` and
-  `SYS:Tools/Commodities`, those that exist. `C:` is always searched last. The directory is the
-  current directory for the command; without one it is the one amigentd was
-  started in. A volume that isn't there is an error at once, never an "insert
-  volume" requester waiting for someone at the Amiga: amigentd, its channels
-  and every command they run have `pr_WindowPtr` set to -1, from 1.3.0 on. A
-  program that wants its requesters back sets its own. The output
-  comes after the command has finished, all at once. Return code `-1` with a
-  failure status: the line could not run at all. When the timeout runs out the
-  command gets Ctrl-C and the reply is status `2`, text `timeout`; the command
-  may keep running if it ignores the break, and its output is lost.
+  its own, with input from `NIL:` and output and errors collected in a file,
+  which goes away afterwards on the success path. By default that file is
+  `T:amigentd-exec-N`. When SYSINFO advertises `exec_scratch=1` and the request
+  has `arg=1`, the capture path is the host-supplied string after the directory
+  (length `h`); amigentd accepts only paths under the `RAM:` volume name, refuses
+  an existing object (no overwrite), streams the capture with the same packing
+  rules as classic EXEC / READ, and only then attempts DeleteFile. Confined
+  replies end with a trailing `u8 cleanup` (`0` uncertain, `1` removed, `2`
+  retained) after the body; a broken transfer leaves owned artefacts in place
+  and sends no cleanup byte. Host timeouts / reply-size refusals are not hard
+  runtime storage bounds on growth during `SystemTags` capture (C-REQ-3
+  incomplete). Older daemons without `exec_scratch` must not be sent `arg=1`
+  (extra payload bytes would desynchronise the channel); the host fails closed
+  instead. A host-side timeout does not guarantee the Amiga process has stopped;
+  on timeout the runner is marked orphan and the channel hands ownership of the
+  run struct to it — the runner alone frees it and deletes only owned capture
+  objects when it finishes; the PC cannot observe that without further contact.
+  The command finds programs along the command path of the Shell that started
+  amigentd (`Path`), so `rx` and the like work. Started from Workbench it takes
+  the path of the Workbench process (the Shell that ran `LoadWB`); if that has
+  none, `SYS:Utilities`, `SYS:Rexxc`, `SYS:System`, `S:`, `SYS:Prefs`,
+  `SYS:WBStartup`, `SYS:Tools` and `SYS:Tools/Commodities`, those that exist.
+  `C:` is always searched last. The directory is the current directory for the
+  command; without one it is the one amigentd was started in. A volume that
+  isn't there is an error at once, never an "insert volume" requester waiting
+  for someone at the Amiga: amigentd, its channels and every command they run
+  have `pr_WindowPtr` set to -1, from 1.3.0 on. A program that wants its
+  requesters back sets its own. The output comes after the command has finished,
+  all at once. Return code `-1` with a failure status: the line could not run at
+  all. When the timeout runs out the command gets Ctrl-C and the reply is status
+  `2`, text `timeout`; the command may keep running if it ignores the break, and
+  its output is lost to the host (orphan disposal may still remove owned files).
 - READ sends the size first. If the file can't be read to the end after that,
   the channel is closed. The first block is read before the size goes out, so
   a file that opens but can't be read (read protected on some handlers) gets
@@ -585,8 +601,9 @@ separated by tabs.
   unpacks, measured once on text-like data at the first SYSINFO; `text` and
   `debug`, `1` while amigentd records screen text and debug output; `note`,
   `1` when it takes [NOTE](#monitor); `readfrom`, `1` when READ can start at an
-  offset (1.3.0); `zz9000`, `1` when the last look at the screen went through a
-  ZZ9000 card's own encoder (see [frame](#frame)); `ports` and `tasks`, the
+  offset (1.3.0); `exec_scratch`, `1` when EXEC accepts `arg=1` with a host-chosen
+  `RAM:` capture path; `zz9000`, `1` when the last look at the screen went through
+  a ZZ9000 card's own encoder (see [frame](#frame)); `ports` and `tasks`, the
   names of all public message ports and of all other tasks, separated by `|`
   (a Shell process by the command it runs), at most 4 KB each. With them a
   client notices other remote control software on the Amiga, such as a second

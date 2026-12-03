@@ -92,7 +92,7 @@ INSTRUCTIONS = """Amigent operates registered Amigas.
 # A tool not named here is not offered and not run: new tools stay out until audited.
 READ_ONLY = safety.read_only()
 READ_ONLY_TOOLS = frozenset({"amiga_list", "amiga_screen_text", "amiga_tasks", "amiga_loaded",
-                             "amiga_notes", "amiga_installs"})
+                             "amiga_notes", "amiga_installs", "amiga_baseline"})
 # Positive allowlist: operations assessed for AMIGENT_TESTING communications
 # behaviour (hold, no reconnect/repeat/fallback/follow-up). Not a write-safety
 # list — target writes that use the assessed command path remain listed.
@@ -111,6 +111,7 @@ TESTING_TOOLS = frozenset({
     "amiga_move",
     "amiga_delete",
     "amiga_status",
+    "amiga_baseline",
     "amiga_loaded",
     "amiga_tasks",
     "amiga_run",
@@ -127,10 +128,10 @@ TESTING_TOOLS = frozenset({
 # the default server makes no claim, so it stays as it was.
 READ_ONLY_INSTRUCTIONS = """Amigent looks at registered Amigas, read-only (AMIGENT_READ_ONLY).
 - The server enforces it: only amiga_list, amiga_screen_text, amiga_loaded,
-  amiga_tasks, amiga_notes and amiga_installs exist, and the line to the Amiga
-  takes only the read commands they use. Nothing is run, changed or written on
-  the Amiga; when a request needs that, tell the user it needs the server
-  without AMIGENT_READ_ONLY.
+  amiga_tasks, amiga_notes, amiga_installs and amiga_baseline exist, and the
+  line to the Amiga takes only the read commands they use. Nothing is run,
+  changed or written on the Amiga; when a request needs that, tell the user it
+  needs the server without AMIGENT_READ_ONLY.
 - An omitted machine uses AMIGENT_HOST, the saved default, or the sole Amiga;
   otherwise pass machine, a saved name or ID, and keep each machine's results apart.
 - amiga_list shows one directory; list the ones below one at a time, recursive
@@ -138,6 +139,7 @@ READ_ONLY_INSTRUCTIONS = """Amigent looks at registered Amigas, read-only (AMIGE
 - amiga_screen_text for what is on the screen, window by window.
 - amiga_loaded for what really runs (a driver, a library version); amiga_tasks
   for the tasks, their state and stack.
+- amiga_baseline for SYSINFO/VOLUMES identity, free RAM and volumes (no AmigaDOS).
 - amiga_notes(topic) for what was learned earlier about a program; amiga_installs
   for the installations recorded on this Amiga."""
 if READ_ONLY:
@@ -506,7 +508,8 @@ _join = join_path
 seen = uptime.Seen()  # under secret.FOLDER, looked up when used
 diary = journal.Journal()  # under secret.FOLDER, looked up when used
 # Looking around changes nothing on the Amiga; a postmortem wants what did.
-UNJOURNALED = {"amiga_status", "amiga_screenshot", "amiga_screenshot_color", "amiga_screen_text",
+UNJOURNALED = {"amiga_status", "amiga_baseline", "amiga_screenshot", "amiga_screenshot_color",
+               "amiga_screen_text",
                "amiga_locks", "amiga_cpu", "amiga_screens", "amiga_ui_tree", "amiga_menus", "amiga_list", "amiga_notes",
                "amiga_installs", "amiga_loaded", "amiga_memory", "amiga_where", "amiga_jobs",
                "amiga_job_output", "amiga_wait_change", "amiga_wait_window", "amiga_wait_text",
@@ -516,6 +519,47 @@ UNJOURNALED = {"amiga_status", "amiga_screenshot", "amiga_screenshot_color", "am
 
 def _amiga_name() -> str:
     return machines.identity(_session().host) or "amiga"
+
+
+@mcp.tool()
+def amiga_baseline() -> str:
+    """Restricted baseline telemetry: identity, memory and volumes without EXEC.
+
+    Uses only SYSINFO and VOLUMES on the command channel. Does not run AmigaDOS,
+    scan for other agents, check for updates, or open arbitrary memory. Missing
+    fields are listed under unavailable. Target roster identity, OS identity and
+    daemon identity are separate sections — absent values are not invented.
+
+    Residual side effects (documented in the JSON): connect may issue SYSINFO so
+    packing rates can be learned; protocol 5+ daemons may measure deflate rates
+    once per boot on that first SYSINFO; COMPRESS may be sent when the host
+    packing level changes. Live T:/assignment resolution is not included.
+    """
+    from . import baseline as baseline_mod
+
+    backend = getattr(_session().ctl, "backend", None)
+    policy = getattr(backend, "policy", None) if backend is not None else None
+    packing_known = None if policy is None else bool(getattr(policy, "known", False))
+
+    info = _with_ctl(_session().ctl.sysinfo)
+    volumes = _with_ctl(_session().ctl.volumes)
+    # Protocol is known only after the channel has connected.
+    backend = getattr(_session().ctl, "backend", None)
+    protocol = getattr(backend, "protocol", None) if backend is not None else None
+    if not isinstance(protocol, int):
+        protocol = None
+
+    host = _session().host
+    report = baseline_mod.build_report(
+        host_id=machines.identity(host) or host,
+        host_name=machines.name_of(host),
+        host_address=machines.address(host) or "",
+        protocol=protocol,
+        info={str(k): str(v) for k, v in info.items()},
+        volumes=volumes,
+        packing_policy_known=packing_known,
+    )
+    return json.dumps(report, indent=1)
 
 
 @mcp.tool()

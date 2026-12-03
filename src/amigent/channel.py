@@ -62,7 +62,7 @@ def pc_outdated(protocol: int) -> str:
 # channel itself, its packing level, and the requests that only look. Opcodes
 # past 37 mean different things on protocol 5 and 6 (41 is TASKS on one and
 # TASKCTL on the other), so those are allowed per protocol.
-READ_ONLY_COMMANDS = frozenset({CMD_AUTH, CMD_CHANNEL, COMPRESS, SYSINFO, DIR, TEXT})
+READ_ONLY_COMMANDS = frozenset({CMD_AUTH, CMD_CHANNEL, COMPRESS, SYSINFO, VOLUMES, DIR, TEXT})
 READ_ONLY_COMMANDS_5 = frozenset({40, 41})  # LOADED and TASKS, when SYSINFO offers them
 READ_ONLY_COMMANDS_6 = frozenset({LOADED, TASKS})
 READ_ONLY_CODE = -1  # not the Amiga's answer: the request never left this PC

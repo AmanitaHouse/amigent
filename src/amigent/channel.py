@@ -498,6 +498,7 @@ class AmigaChannel(VolumeFlush):
     # link
 
     def connect(self) -> None:
+        safety.guard(self.host)
         self.close()
         try:
             if self.address:
@@ -1051,6 +1052,7 @@ class Commands:
         self.backend = channel
 
     def connect(self) -> None:
+        safety.guard(self.host)
         if self.backend is None:
             channel = self._channel()
             try:
@@ -1062,7 +1064,7 @@ class Commands:
             except AmigaError as e:
                 # amigactld is plain TCP and has no read-only gate: neither switch falls back to it.
                 if ("refused the key" in str(e) or "wants a key" in str(e)
-                        or safety.require_tls() or self.read_only):
+                        or safety.require_tls() or self.read_only or safety.testing()):
                     raise
                 first = e
             legacy = AmigaCtl(self.host, self.ctl_port, self.timeout)

@@ -839,6 +839,7 @@ settings and menu entries; see
 | `AMIGENT_TLS` | `auto` | `off` talks to `amigentd` unencrypted even with a certificate |
 | `AMIGENT_REQUIRE_TLS` | off | `1`: TLS with the pinned certificate or no connection at all, see [Security](#security) |
 | `AMIGENT_READ_ONLY` | off | `1`: the MCP server offers only tools that change nothing, see [Security](#security) |
+| `AMIGENT_TESTING` | off | `1`: no automatic reconnect, repeat, fallback or follow-up after a drop, see [Security](#security) |
 | `AMIGENT_GDB` | | `host:port` of WinUAE's GDB server, when not set as `"gdb"` in `amigas.json` |
 | `AMIGENT_WINUAE` | | WinUAE's program, when not set as `"winuae"` in `amigas.json` |
 | `AMIGENT_NO_UPDATE_CHECK` | | `1` stops looking for new releases (also `python -m amigent.update off`) |
@@ -902,6 +903,19 @@ or the close gadget ends it, C clears the log.
   hints: an AI app may act on them, and its tools have not all been audited
   for what a hint would claim. These tools do show the Amiga's file names,
   screen text and tasks to the AI.
+- `AMIGENT_TESTING=1` is for external test orchestrators that must not talk to
+  an Amiga again on their own after the link fails. With it set, a dropped
+  command or screen link does **not** reconnect, does **not** repeat the
+  request, does **not** fall back to `amigactld`, and does **not** call
+  `amiga_status` (or keep polling a follower) afterwards. The original error
+  is kept: if the request may already have reached the Amiga, the error is an
+  *uncertain completion*; if it never left this PC, it says *not attempted*.
+  That Amiga is then **held** in this process until
+  `amigent.safety.resume(name)` (or `resume()` for every held Amiga) is called
+  after recovery is authorised. Clearing `AMIGENT_TESTING` does **not** clear
+  a hold, so the mode cannot silently turn back into ordinary reconnect
+  behaviour for an Amiga that already failed. With the variable off and no
+  hold, Amigent reconnects and follows up as before.
 - What `AMIGENT_REQUIRE_TLS` does not cover: the link to WinUAE's GDB server
   (`amiga_emulator`, `amiga_trace` on an emulator) is plain TCP on the PC;
   `amiga_pistorm` uses ssh and `amiga_serial_log` a local serial port. The

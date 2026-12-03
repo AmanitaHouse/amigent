@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from . import safety
+
 DEBUG = "debug"
 
 
@@ -47,6 +49,9 @@ class Follower:
 
     def tick(self) -> None:
         """One look; the thread calls it, tests call it directly."""
+        if safety.testing() and self.lost_since is not None:
+            # Do not keep polling a held or dropped Amiga under AMIGENT_TESTING.
+            return
         try:
             position, data = self.fetch(self.position)
         except Exception as e:  # noqa: BLE001 - a log copier must outlive any failure
@@ -54,6 +59,9 @@ class Follower:
                 self.lost_since = time.time()
                 self.error = str(e) or type(e).__name__
                 self._mark(f"the Amiga does not answer: {self.error}")
+                if safety.testing():
+                    self._mark("AMIGENT_TESTING: stopped following after communications loss")
+                    self._stop.set()
             return
         if self.lost_since is not None:
             self._mark("the Amiga answers again")

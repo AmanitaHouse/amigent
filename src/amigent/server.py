@@ -25,7 +25,7 @@ from . import gdb, journal, memory, net, probes, safety, secret, system, tls, up
 from . import emu68net, serial_log
 from .sessions import Sessions, active, bound, bind_callback, current as _session
 from .client import join_path
-from .errors import AmigaError
+from .errors import AmigaError, UncertainCompletion
 from .amigentd import Amigentd, AmigentdError
 from .channel import Commands, Request, pc_outdated, perform
 from .power import BOOT_WAIT, RESTART_WAIT, power_cycle, set_power, wait_for_port, flush_volumes, reboot, wait_gone
@@ -375,10 +375,22 @@ def _screen_lock():
 
 
 def _with_ctl(fn):
-    """Run fn against amigactld, reconnecting once after a dropped link."""
+    """Run fn against the command channel, reconnecting once after a dropped link.
+
+    Under AMIGENT_TESTING there is no reconnect and no repeat: the Amiga is held
+    and the caller gets the original failure (uncertain when the request may
+    already have been sent).
+    """
+    host = _session().host
+    safety.guard(host)
     with _exclusive():
         if not _session().ctl.connected:
-            _session().ctl.connect()
+            try:
+                _session().ctl.connect()
+            except AmigaError as e:
+                if safety.testing():
+                    safety.fail_closed(host, e, stage="before transmission", sent=False)
+                raise
         try:
             return fn()
         except (OSError, EOFError, AmigaError) as e:
@@ -387,8 +399,12 @@ def _with_ctl(fn):
             _session().ctl.close()
             if isinstance(e, TimeoutError):
                 # The command reached the Amiga and may still run: repeating it could run it twice.
+                if safety.testing():
+                    safety.fail_closed(host, e, stage="waiting for reply", sent=True)
                 raise AmigaError("no answer in time; the command may still be running on the "
                                  "Amiga. Use amiga_job for long work") from e
+            if safety.testing():
+                safety.fail_closed(host, e, stage="during command", sent=True)
             try:
                 _session().ctl.connect()
             except AmigaError as down:
@@ -400,7 +416,8 @@ def _with_ctl(fn):
 
 
 def _with_screen(fn):
-    """Run fn against amigentd; the client reconnects by itself."""
+    """Run fn against amigentd; the client reconnects by itself unless AMIGENT_TESTING."""
+    safety.guard(_session().host)
     with _screen_lock():
         return fn()
 
@@ -3975,6 +3992,10 @@ def amiga_run(program: str, args: str = "", timeout: float = 60, cd: str = "",
     except AmigaError as e:
         report.append(f"did not finish: {e}")
         if e.code is None:  # the link is gone: a crash?
+            if safety.testing() or isinstance(e, UncertainCompletion) or safety.held(_session().host):
+                # AMIGENT_TESTING: never call amiga_status (or anything else) after a drop.
+                report.append("AMIGENT_TESTING: no automatic amiga_status after a dropped link")
+                return "\n".join(report)
             time.sleep(5)
             try:
                 report.append(f"after reconnecting:\n{amiga_status()}")

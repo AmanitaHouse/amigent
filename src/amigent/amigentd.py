@@ -156,6 +156,7 @@ class Amigentd:
         self.listeners: list = []  # called as listener("size", (w, h)) or ("tiles", [...])
 
     def connect(self) -> None:
+        safety.guard(self.host)
         self.close()
         if safety.read_only():  # this link carries mouse, keys, RUN and PUT
             raise AmigentdError("AMIGENT_READ_ONLY is set; the screen connection was not opened")
@@ -494,14 +495,20 @@ class Amigentd:
         self._sock.sendall(struct.pack(">BBHHHH", cmd, arg, a, b, c, d))
 
     def _retry(self, fn):
-        """Run fn, reconnecting once: the service may have dropped an idle link."""
+        """Run fn, reconnecting once: the service may have dropped an idle link.
+
+        Under AMIGENT_TESTING there is no reconnect and no repeat.
+        """
         if not self._sock:
             self.connect()
         try:
             result = fn()
         except AmigentdRefused:
             raise
-        except (OSError, AmigentdError, AssertionError):
+        except (OSError, AmigentdError, AssertionError) as e:
+            if safety.testing():
+                self.close()
+                safety.fail_closed(self.host, e, stage="during screen request", sent=True)
             if self.protocol < 2 and time.monotonic() - self._last_used < 100:
                 # Old amigentd: not the idle timeout, so another client took over
                 # and may have received tiles our picture is missing.

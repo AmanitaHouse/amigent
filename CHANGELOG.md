@@ -5,6 +5,11 @@ Versions follow [semver](https://semver.org). The number lives in
 
 ## unreleased
 
+- `AMIGENT_TESTING=1`: after a communications loss, do not reconnect, repeat,
+  fall back to `amigactld`, or follow up with `amiga_status` / further follower
+  polls. Report uncertain completion when the request may already have been
+  sent; hold that Amiga until `amigent.safety.resume(...)`. Default interactive
+  reconnect behaviour is unchanged when the switch is off and no hold is set.
 - `AMIGENT_REQUIRE_TLS=1`: TLS with the pinned certificate or no connection.
   No plain dial, no `amigactld` fallback, no network sweep for a moved Amiga,
   no key on a plain line, and no plain hello read to explain a refused TLS

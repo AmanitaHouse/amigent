@@ -5,6 +5,15 @@ Versions follow [semver](https://semver.org). The number lives in
 
 ## unreleased
 
+- `amiga_baseline`: restricted SYSINFO/VOLUMES telemetry (target roster vs OS vs
+  daemon identity, free RAM in bytes, mounted volumes) without EXEC, agent
+  scans or update checks. Available under `AMIGENT_READ_ONLY` and
+  `AMIGENT_TESTING`. Missing fields are listed; live assignments/`T:` are not
+  resolved in this increment. The MCP result is always a single JSON object
+  (machine labels and outdated-client warnings are fields, never text prefixes);
+  monitor NOTE lines are never sent for baseline; daemon binary revision stays
+  explicitly unavailable. Connect-time packing-rate learning and COMPRESS sync
+  remain documented residual effects.
 - `AMIGENT_TESTING=1`: after a communications loss, do not reconnect, repeat,
   fall back to `amigactld`, rediscover on the LAN, probe plain diagnostic
   ports, or follow up with `amiga_status` / further follower polls. Report
@@ -23,15 +32,15 @@ Versions follow [semver](https://semver.org). The number lives in
   port; `amiga_restart` waits on the TLS port, with time for a slow handshake,
   and `amiga_machines` and the overview check reachability there.
 - `AMIGENT_READ_ONLY=1`: `amigent-server` lists and runs only `amiga_list`,
-  `amiga_screen_text`, `amiga_tasks`, `amiga_loaded`, `amiga_notes` and
-  `amiga_installs`, on every saved Amiga, refuses every other name, and will
-  not start with anything else registered. Its channel sends only the commands
-  those tools need; `amiga_tasks` leaves out the PowerPC section, which runs
-  commands. There is no update check either, and the server's instructions to
-  the AI name only those six tools.
-  `amiga_list` lists one directory at a time there. With mcp 1.7 or later
-  these six tools carry the MCP hint `readOnlyHint`; the default server gives
-  no hints, as before.
+  `amiga_screen_text`, `amiga_tasks`, `amiga_loaded`, `amiga_notes`,
+  `amiga_installs` and `amiga_baseline`, on every saved Amiga, refuses every
+  other name, and will not start with anything else registered. Its channel
+  sends only the commands those tools need (including VOLUMES for baseline);
+  `amiga_tasks` leaves out the PowerPC section, which runs commands. There is
+  no update check either, and the server's instructions to the AI name only
+  those tools. `amiga_list` lists one directory at a time there. With mcp 1.7
+  or later these tools carry the MCP hint `readOnlyHint`; the default server
+  gives no hints, as before.
 
 ## 1.5.0 (2026-11-23)
 

@@ -887,20 +887,22 @@ or the close gadget ends it, C clears the log.
   handshake. A handshake that stalls or fails counts as neither.
   `amiga_machines` and the overview count an Amiga as reachable only there.
 - `AMIGENT_READ_ONLY=1` makes `amigent-server` offer only `amiga_list`,
-  `amiga_screen_text`, `amiga_tasks`, `amiga_loaded`, `amiga_notes` and
-  `amiga_installs`, for every saved Amiga (`machine=`). Every other tool, and
-  any tool added later, is neither listed nor run, whatever the AI app's own
-  tool switches say, and the server refuses to start if anything else is
-  registered. Its command channel sends only the commands those tools need
-  (DIR, TEXT, TASKS, LOADED, SYSINFO), it does not fall back to `amigactld`, it
-  opens no screen connection (that one carries mouse and keys), and
-  `amigent-monitor` gets no line per tool. `amiga_tasks` leaves out the
-  PowerPC section (it runs WarpOS's `stat`), and the server does not look for
-  a new Amigent release. Its instructions to the AI name only those six tools.
-  `amiga_list` lists one directory at a time there, never recursively. With
-  mcp 1.7 or later these tools carry the MCP hint `readOnlyHint`; hints are
-  for the AI app, the server does the enforcing. The default server gives no
-  hints: an AI app may act on them, and its tools have not all been audited
+  `amiga_screen_text`, `amiga_tasks`, `amiga_loaded`, `amiga_notes`,
+  `amiga_installs` and `amiga_baseline`, for every saved Amiga (`machine=`).
+  Every other tool, and any tool added later, is neither listed nor run,
+  whatever the AI app's own tool switches say, and the server refuses to start
+  if anything else is registered. Its command channel sends only the commands
+  those tools need (DIR, TEXT, TASKS, LOADED, SYSINFO, VOLUMES), it does not
+  fall back to `amigactld`, it opens no screen connection (that one carries
+  mouse and keys), and `amigent-monitor` gets no line per tool. `amiga_tasks`
+  leaves out the PowerPC section (it runs WarpOS's `stat`), and the server
+  does not look for a new Amigent release. Its instructions to the AI name
+  only those tools. `amiga_baseline` returns SYSINFO/VOLUMES identity, free
+  RAM and volumes without EXEC; live assignments such as `T:` are not resolved
+  there. `amiga_list` lists one directory at a time there, never recursively.
+  With mcp 1.7 or later these tools carry the MCP hint `readOnlyHint`; hints
+  are for the AI app, the server does the enforcing. The default server gives
+  no hints: an AI app may act on them, and its tools have not all been audited
   for what a hint would claim. These tools do show the Amiga's file names,
   screen text and tasks to the AI.
 - `AMIGENT_TESTING=1` is for external test orchestrators that must not talk to
@@ -927,13 +929,14 @@ or the close gadget ends it, C clears the log.
   jobs, input tools, emulator/PiStorm/serial/Aminet/update/viewer/find):
   `amiga_machines`, `amiga_exec`, `amiga_list`, `amiga_read_text`,
   `amiga_write_text`, `amiga_put`, `amiga_get`, `amiga_mkdir`, `amiga_move`,
-  `amiga_delete`, `amiga_status`, `amiga_loaded`, `amiga_tasks`, `amiga_run`,
-  `amiga_screen_text`, `amiga_screenshot`, `amiga_screens`, `amiga_notes`,
-  `amiga_note`, `amiga_installs`, `amiga_link`. That list is about
-  *communications* behaviour under hold — not target-write safety. Concurrent
-  followers and long-running wait/job/input paths are excluded until hold
-  enforcement across simultaneous activity is guaranteed. Target-directed
-  `amigent-monitor` notes are suppressed (host diary still records).
+  `amiga_delete`, `amiga_status`, `amiga_baseline`, `amiga_loaded`,
+  `amiga_tasks`, `amiga_run`, `amiga_screen_text`, `amiga_screenshot`,
+  `amiga_screens`, `amiga_notes`, `amiga_note`, `amiga_installs`, `amiga_link`.
+  That list is about *communications* behaviour under hold — not target-write
+  safety. Concurrent followers and long-running wait/job/input paths are
+  excluded until hold enforcement across simultaneous activity is guaranteed.
+  Target-directed `amigent-monitor` notes are suppressed (host diary still
+  records).
   **MCP failure markers** (search tool error text; do not rely on Python
   exception types after JSON-RPC): `AMIGENT_TESTING_ERR=uncertain_completion`,
   `AMIGENT_TESTING_ERR=not_attempted`, `AMIGENT_TESTING_ERR=held`,

@@ -8,10 +8,13 @@ Versions follow [semver](https://semver.org). The number lives in
 - `AMIGENT_TESTING=1`: after a communications loss, do not reconnect, repeat,
   fall back to `amigactld`, rediscover on the LAN, probe plain diagnostic
   ports, or follow up with `amiga_status` / further follower polls. Report
-  uncertain completion when the request may already have been sent; hold that
-  Amiga until `amigent.safety.resume(...)` in the same process. MCP tools raise
-  on uncertain completion (including `amiga_run`). Default interactive
-  reconnect behaviour is unchanged when the switch is off and no hold is set.
+  uncertain completion when the request may already have been sent (including
+  partial wire writes); hold that Amiga until `amigent.safety.resume(...)` in
+  the same process. MCP tools raise on uncertain completion (including
+  `amiga_run`); machine labels keep the `UncertainCompletion` type. Monitor
+  notes to the Amiga are suppressed; tools outside the testing-compatible
+  server scope are refused. Default interactive reconnect behaviour is
+  unchanged when the switch is off and no hold is set.
 - `AMIGENT_REQUIRE_TLS=1`: TLS with the pinned certificate or no connection.
   No plain dial, no `amigactld` fallback, no network sweep for a moved Amiga,
   no key on a plain line, and no plain hello read to explain a refused TLS

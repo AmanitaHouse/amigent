@@ -504,16 +504,21 @@ class Amigentd:
 
         Under AMIGENT_TESTING there is no reconnect and no repeat.
         """
+        safety.guard(self.host)
         if not self._sock:
             self.connect()
+        # Existing sockets must still respect a hold taken while this client was open.
+        safety.guard(self.host)
         try:
             result = fn()
         except AmigentdRefused:
             raise
         except (OSError, AmigentdError, AssertionError) as e:
-            if safety.testing() and safety.is_comms_failure(e):
+            if safety.testing():
                 self.close()
-                safety.fail_closed(self.host, e, stage="during screen request", sent=True)
+                if safety.is_comms_failure(e):
+                    safety.fail_closed(self.host, e, stage="during screen request", sent=True)
+                raise  # never fall through to reconnect under testing
             if self.protocol < 2 and time.monotonic() - self._last_used < 100:
                 # Old amigentd: not the idle timeout, so another client took over
                 # and may have received tiles our picture is missing.

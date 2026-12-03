@@ -924,13 +924,15 @@ or the close gadget ends it, C clears the log.
   boundary unless separately controlled.
   **Supported testing-mode scope:** command channel and screen-client paths
   used by `amigent-server` (including `_with_ctl`, `_with_screen`, channel
-  `_one`/`pipeline`, `Amigentd._retry`/`_once`, notes on an existing link,
-  followers, and `amiga_machines` greetings for held Amigas). **Outside that
-  scope** (not claimed safe under this switch alone): the remote desktop
-  (`amigent-viewer`), the overview (`amigent-fleet`), `amigent-setup`, WinUAE
-  GDB, PiStorm SSH, serial capture, Aminet/HTTPS update checks, and power
-  commands — set the same environment for those processes only when they are
-  meant to honour it, or keep them stopped during testing-compatible runs.
+  `_one`/`pipeline`/`_request`, `Amigentd._retry`/`_once`, followers, and
+  `amiga_machines` greetings for held Amigas). Target-directed
+  `amigent-monitor` notes are suppressed under this switch (the host diary
+  still records). Tools outside that scope
+  (`amiga_emulator`, `amiga_pistorm`, `amiga_serial_log`, `amiga_power`,
+  `amiga_update`, Aminet tools, `amiga_find`, `amiga_viewer`) are **refused**
+  by the server while `AMIGENT_TESTING` is set. Separate processes
+  (`amigent-viewer`, `amigent-fleet`, `amigent-setup`) remain outside this
+  process's hold — keep them stopped during testing-compatible runs.
   With the variable off and no hold, Amigent reconnects and follows up as
   before.
 - What `AMIGENT_REQUIRE_TLS` does not cover: the link to WinUAE's GDB server

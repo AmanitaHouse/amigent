@@ -639,12 +639,35 @@ class AmigaChannel(VolumeFlush):
     def _request(self, cmd: int, path: str = "", arg: int = 0, y: int = 0, w: int = 0, h: int = 0,
                  payload: bytes = b"", timeout: float | None = None) -> None:
         """Send a request; raise AmigaError with code for a refusal."""
+        safety.guard(self.host)
+        begun = False
         if not self._sock:
-            self.connect()
-        self._sync_packing()
-        self._sock.settimeout(timeout if timeout is not None else self.timeout)
-        self._put(Request(cmd, path, arg, y, w, h, payload))
-        self._status()
+            try:
+                self.connect()
+            except AmigaError as e:
+                if safety.testing() and safety.is_comms_failure(e):
+                    safety.fail_closed(self.host, e, stage="before transmission", sent=False)
+                raise
+        # Existing sockets must still respect a hold taken while this channel was open.
+        safety.guard(self.host)
+        try:
+            self._sync_packing()
+            self._sock.settimeout(timeout if timeout is not None else self.timeout)
+            # Any failure from here may follow bytes already leaving this PC.
+            begun = True
+            self._put(Request(cmd, path, arg, y, w, h, payload))
+            self._status()
+        except OSError as e:
+            self.close()
+            if safety.testing():
+                safety.fail_closed(self.host, e, stage="during command", sent=begun)
+            raise
+        except AmigaError as e:
+            if e.code is None:
+                self.close()
+                if safety.testing() and safety.is_comms_failure(e):
+                    safety.fail_closed(self.host, e, stage="during command", sent=begun)
+            raise
 
     def _text(self, cmd: int, path: str = "") -> list[str]:
         self._request(cmd, path)
@@ -668,17 +691,20 @@ class AmigaChannel(VolumeFlush):
                 if safety.testing() and safety.is_comms_failure(e):
                     safety.fail_closed(self.host, e, stage="before transmission", sent=False)
                 raise
+        safety.guard(self.host)
         for req in requests:  # all or nothing: a refusal halfway would leave answers in flight
             self._allow(req.cmd)
         results: list = [None] * len(requests)
         asked = [0.0] * len(requests)
         sent = got = 0
+        begun = False  # True once the first wire write of this pipeline may have started
         try:
             self._sync_packing()
             while got < len(requests):
                 while sent < len(requests) and sent - got < window:
                     safety.guard(self.host)
                     self._sock.settimeout(self.timeout)
+                    begun = True
                     self._put(requests[sent])
                     asked[sent] = self._asked
                     sent += 1
@@ -695,7 +721,7 @@ class AmigaChannel(VolumeFlush):
         except (OSError, AmigaError) as e:
             self.close()  # half-read answers: nothing after this point lines up any more
             if safety.testing() and safety.is_comms_failure(e):
-                safety.fail_closed(self.host, e, stage="during pipeline", sent=sent > 0)
+                safety.fail_closed(self.host, e, stage="during pipeline", sent=begun)
             raise
         return results
 
@@ -769,11 +795,13 @@ class AmigaChannel(VolumeFlush):
                 if safety.testing() and safety.is_comms_failure(e):
                     safety.fail_closed(self.host, e, stage="before transmission", sent=False)
                 raise
+        safety.guard(self.host)
         try:
             self._sync_packing()
             self._sock.settimeout(self.timeout)
-            self._put(req)
+            # Mark before _put: a partial sendall is still uncertain completion.
             sent = True
+            self._put(req)
             self._sock.settimeout(max(req.wait, self.timeout))
             self._status()
             return req.read(self)
@@ -873,9 +901,10 @@ class AmigaChannel(VolumeFlush):
         """A line for amigent-monitor's window on the Amiga: what the agent is doing.
 
         NOTE has no answer, so it costs no round trip and the stream stays in
-        step. Silently nothing on an amigentd that doesn't know it, and on a
-        read-only channel."""
-        if not self._sock or self.protocol < PACK_PROTOCOL or self.read_only:
+        step. Silently nothing on an amigentd that doesn't know it, on a
+        read-only channel, and under AMIGENT_TESTING (host diary stays local)."""
+        safety.guard(self.host)
+        if safety.testing() or not self._sock or self.protocol < PACK_PROTOCOL or self.read_only:
             return
         if getattr(self, "_notes", None) is None:
             self._notes = self.sysinfo().get("note") == "1"
@@ -883,7 +912,13 @@ class AmigaChannel(VolumeFlush):
             return
         raw = text.encode(ENCODING, "replace")[:NOTE_MAX]
         self._sock.settimeout(self.timeout)
-        self._send(struct.pack(">BBHHHH", NOTE, 0, len(raw), 0, 0, 0) + raw)
+        try:
+            self._send(struct.pack(">BBHHHH", NOTE, 0, len(raw), 0, 0, 0) + raw)
+        except OSError as e:
+            self.close()
+            if safety.testing():
+                safety.fail_closed(self.host, e, stage="during monitor note", sent=True)
+            raise
 
     # protocol 6
 

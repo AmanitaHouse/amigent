@@ -443,20 +443,225 @@ def test_amiga_run_default_still_follows_up(monkeypatch):
     assert "after reconnecting:\nsysinfo ok" in text
 
 
-def test_machine_label_preserves_uncertain_type(monkeypatch):
+def test_held_request_with_existing_socket(monkeypatch):
+    """Acceptance 1: held _request() must not put on an already-open socket."""
+    monkeypatch.setenv("AMIGENT_TESTING", "1")
+    safety.mark_held(HOST)
+    chan = AmigaChannel(HOST, 6801, timeout=1)
+    chan._sock = object()
+    puts = {"n": 0}
+    monkeypatch.setattr(chan, "_put", lambda req: puts.__setitem__("n", puts["n"] + 1))
+    monkeypatch.setattr(chan, "_sync_packing", lambda: None)
+    with pytest.raises(AmigaError, match="held"):
+        chan._request(DIR, "RAM:")
+    assert puts["n"] == 0
+
+
+def test_held_retry_with_existing_socket(monkeypatch):
+    """Acceptance 2: held _retry() must not run fn on an already-open socket."""
+    monkeypatch.setenv("AMIGENT_TESTING", "1")
+    safety.mark_held(HOST)
+    screen = Amigentd(HOST, 6801, timeout=1)
+    screen._sock = object()
+    ran = {"n": 0}
+
+    def fn():
+        ran["n"] += 1
+        return "ok"
+
+    with pytest.raises(AmigaError, match="held"):
+        screen._retry(fn)
+    assert ran["n"] == 0
+
+
+class _Sock:
+    """Stand-in socket: enough for settimeout before a scripted _put failure."""
+
+    def settimeout(self, value):
+        self.timeout = value
+
+
+def test_partial_put_in_one_is_uncertain(monkeypatch):
+    """Acceptance 3a: failure inside _put after transmission began is uncertain."""
+    monkeypatch.setenv("AMIGENT_TESTING", "1")
+    chan = AmigaChannel(HOST, 6801, timeout=1)
+    chan._sock = _Sock()
+    monkeypatch.setattr(chan, "_sync_packing", lambda: None)
+
+    def boom_put(req):
+        raise OSError("partial sendall")
+
+    monkeypatch.setattr(chan, "_put", boom_put)
+    monkeypatch.setattr(chan, "close", lambda: None)
+    with pytest.raises(UncertainCompletion) as raised:
+        chan._one(Request(DIR, "RAM:"))
+    assert "uncertain completion" in str(raised.value)
+    assert "not attempted" not in str(raised.value)
+    assert isinstance(raised.value.__cause__, OSError)
+    assert safety.held(HOST)
+
+
+def test_partial_put_first_pipeline_is_uncertain(monkeypatch):
+    """Acceptance 3b: failure on the first pipeline _put is uncertain, not 'not attempted'."""
+    monkeypatch.setenv("AMIGENT_TESTING", "1")
+    chan = AmigaChannel(HOST, 6801, timeout=1)
+    chan._sock = _Sock()
+    chan.protocol = 6
+    monkeypatch.setattr(chan, "_sync_packing", lambda: None)
+    monkeypatch.setattr(chan, "_allow", lambda cmd: None)
+
+    def boom_put(req):
+        raise OSError("broken pipe on first write")
+
+    monkeypatch.setattr(chan, "_put", boom_put)
+    monkeypatch.setattr(chan, "close", lambda: None)
+    with pytest.raises(UncertainCompletion) as raised:
+        chan.pipeline([Request(DIR, "RAM:")])
+    assert "uncertain completion" in str(raised.value)
+    assert "not attempted" not in str(raised.value)
+    assert safety.held(HOST)
+
+
+def test_testing_suppresses_monitor_notes(monkeypatch):
+    """Acceptance 4: under testing, notes never hit the target; diary stays host-side."""
+    monkeypatch.setenv("AMIGENT_TESTING", "1")
     session = MachineSession(HOST)
-
-    def boom():
-        raise UncertainCompletion("AMIGENT_TESTING: uncertain completion (during command): x")
-
+    ctl = _ScriptedCtl()
+    session.ctl = ctl
     with bound(session):
-        # Simulate the labelled wrapper path.
-        try:
-            raise UncertainCompletion("during command")
-        except UncertainCompletion as e:
-            labelled = UncertainCompletion(f"Box (10.0.0.5): {e}")
-            assert isinstance(labelled, UncertainCompletion)
-            assert "Box" in str(labelled)
+        assert server._note("amiga_list SYS:") is False
+    assert ctl.notes == 0
+    # Channel.note likewise skips the wire while testing.
+    chan = AmigaChannel(HOST, 6801, timeout=1)
+    chan._sock = object()
+    chan.protocol = 6
+    chan._notes = True
+    sends = {"n": 0}
+    monkeypatch.setattr(chan, "_send", lambda data: sends.__setitem__("n", sends["n"] + 1))
+    chan.note("should stay local")
+    assert sends["n"] == 0
+
+
+def test_mcp_uncertain_and_labelled_dispatch(monkeypatch):
+    """Acceptance 5: real MCP call_tool + labelled wrapper preserve failure classes."""
+    import asyncio
+
+    from amigent.sessions import active
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    monkeypatch.setenv("AMIGENT_TESTING", "1")
+    session = MachineSession(HOST)
+    ctl = _ScriptedCtl()
+    original = AmigaError("connection closed by amigentd")
+    ctl._fail_exec = original
+    session.ctl = ctl
+    monkeypatch.setattr(session, "refresh_address", lambda: None)
+    label = "Box (192.0.2.10)"
+    monkeypatch.setattr(server.sessions, "resolve",
+                        lambda machine="": (session, label if machine else ""))
+    # call_tool must not inherit a leftover bound session from other tests.
+    token = active.set(None)
+    try:
+        # FastMCP wraps tool exceptions in ToolError; clients distinguish by text.
+        with pytest.raises(ToolError) as plain:
+            asyncio.run(server.mcp.call_tool("amiga_exec", {"command": "Version"}))
+        plain_text = str(plain.value)
+        assert "uncertain completion" in plain_text
+        assert "not attempted" not in plain_text
+        # Cause chain keeps the typed UncertainCompletion for in-process clients.
+        cause = plain.value.__cause__
+        while cause is not None and not isinstance(cause, UncertainCompletion):
+            cause = cause.__cause__
+        assert isinstance(cause, UncertainCompletion)
+        assert safety.held(HOST)
+
+        safety.resume(HOST)
+        ctl2 = _ScriptedCtl()
+        ctl2._fail_exec = AmigaError("connection closed by amigentd")
+        session.ctl = ctl2
+        # Real labelled wrapper (sync path): type preserved, not a hand-built exception.
+        with pytest.raises(UncertainCompletion) as labelled:
+            server.amiga_exec("Version", machine="Box")
+        text = str(labelled.value)
+        assert text.startswith(f"{label}:")
+        assert "uncertain completion" in text
+        assert isinstance(labelled.value, UncertainCompletion)
+        assert safety.held(HOST)
+
+        # Same distinction through MCP call_tool with machine=.
+        safety.resume(HOST)
+        ctl2b = _ScriptedCtl()
+        ctl2b._fail_exec = AmigaError("connection closed by amigentd")
+        session.ctl = ctl2b
+        with pytest.raises(ToolError) as mcp_labelled:
+            asyncio.run(server.mcp.call_tool(
+                "amiga_exec", {"command": "Version", "machine": "Box"}))
+        assert label in str(mcp_labelled.value)
+        assert "uncertain completion" in str(mcp_labelled.value)
+
+        # Known non-execution: "not attempted", not uncertain completion.
+        safety.resume(HOST)
+        ctl3 = _ScriptedCtl()
+        ctl3.connected = False
+        ctl3._fail_connect = AmigaError("cannot reach amigentd")
+        session.ctl = ctl3
+        with pytest.raises(ToolError) as missing:
+            asyncio.run(server.mcp.call_tool("amiga_exec", {"command": "Version"}))
+        assert "not attempted" in str(missing.value)
+        assert "uncertain completion" not in str(missing.value)
+        cause = missing.value.__cause__
+        while cause is not None and not isinstance(cause, AmigaError):
+            cause = cause.__cause__
+        assert isinstance(cause, AmigaError)
+        assert not isinstance(cause, UncertainCompletion)
+
+        # Unsupported tools are refused under testing (enforcement, not docs alone).
+        safety.resume()
+        with pytest.raises(ToolError, match="outside the testing-compatible"):
+            asyncio.run(server.mcp.call_tool("amiga_power", {"action": "off"}))
+    finally:
+        active.reset(token)
+        session.lookout._pool.shutdown(wait=True)
+
+
+def test_default_interactive_regression(monkeypatch):
+    """Acceptance 6: with testing off, reconnect/repeat and notes behave as before."""
+    session = MachineSession(HOST)
+    ctl = _ScriptedCtl()
+    ctl._fail_exec = AmigaError("connection closed by amigentd")
+    session.ctl = ctl
+    with bound(session):
+        assert server._with_ctl(lambda: session.ctl.exec("Version")) == ExecResult(0, "ran Version")
+    assert ctl.execs == 2
+    assert ctl.connects == 1
+    assert not safety.held(HOST)
+
+    screen = Amigentd(HOST, 6801, timeout=1)
+    screen._sock = object()
+    screen.protocol = 6
+    screen._last_used = 0.0
+    state = {"phase": 0, "connects": 0}
+
+    def flaky():
+        state["phase"] += 1
+        if state["phase"] == 1:
+            raise AmigentdError("connection closed by amigentd")
+        return "ok"
+
+    def connect():
+        state["connects"] += 1
+        screen._sock = object()
+
+    monkeypatch.setattr(screen, "connect", connect)
+    monkeypatch.setattr(screen, "close", lambda: None)
+    assert screen._retry(flaky) == "ok"
+    assert state["connects"] == 1
+
+    # Notes still reach an up link when testing is off.
+    ctl.connected = True
+    with bound(session):
+        assert server._note("amiga_list") is True
+    assert ctl.notes == 1
 
 
 def test_follower_stops_polling_under_testing(tmp_path, monkeypatch):

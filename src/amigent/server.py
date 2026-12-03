@@ -160,10 +160,12 @@ def note_line(name: str, kwargs: dict, defaults: dict | None = None) -> str:
 def _note(line: str) -> bool:
     """Best effort and only on a link that is up: the monitor must never cost a tool.
 
-    Read-only, amigent-monitor gets no line: NOTE is a command like any other.
-    A held Amiga under AMIGENT_TESTING is never contacted for a note, and a note
-    never opens a fresh connection."""
-    if READ_ONLY:
+    Read-only and AMIGENT_TESTING: no target-directed monitor line (host diary still
+    records via _noted). A held Amiga is never contacted; a note never opens a
+    fresh connection. Outside testing, a wire failure is swallowed so a tool still
+    returns; under testing notes never reach the wire, so they cannot leave a hold
+    race that silently lets later operations continue."""
+    if READ_ONLY or safety.testing():
         return False
     if safety.held(_session().host):
         return False
@@ -288,6 +290,14 @@ def _refused(fn):
 
 UNTARGETED = {"amiga_everywhere", "amiga_machines", "amiga_aminet_search", "amiga_aminet_readme", "amiga_update"}
 
+# Outside the testing-compatible amigent-server scope when AMIGENT_TESTING=1.
+# Enforced here; viewer/fleet/setup processes are separate and not covered.
+TESTING_UNSUPPORTED = {
+    "amiga_emulator", "amiga_pistorm", "amiga_serial_log", "amiga_power",
+    "amiga_update", "amiga_aminet_search", "amiga_aminet_readme", "amiga_aminet_install",
+    "amiga_find", "amiga_viewer",
+}
+
 
 def _tool_noted(*args, **kwargs):
     def register(name):
@@ -308,6 +318,11 @@ def _tool_noted(*args, **kwargs):
 
         @functools.wraps(fn)
         def run(*args, **kwargs):
+            if safety.testing() and fn.__name__ in TESTING_UNSUPPORTED:
+                raise AmigaError(
+                    f"AMIGENT_TESTING: {fn.__name__} is outside the testing-compatible "
+                    "server scope"
+                )
             if not targeted:
                 return fn(*args, **kwargs)
             machine = kwargs.pop("machine", "")
@@ -412,6 +427,8 @@ def _with_ctl(fn):
                 raise
         try:
             return fn()
+        except UncertainCompletion:
+            raise  # keep lower-layer testing classification (e.g. channel begun/sent)
         except (OSError, EOFError, AmigaError) as e:
             if isinstance(e, AmigaError) and e.code is not None:
                 raise  # the daemon answered, this is a real command error
@@ -424,8 +441,10 @@ def _with_ctl(fn):
                     safety.fail_closed(host, e, stage="waiting for reply", sent=True)
                 raise AmigaError("no answer in time; the command may still be running on the "
                                  "Amiga. Use amiga_job for long work") from e
-            if safety.testing() and safety.is_comms_failure(e):
-                safety.fail_closed(host, e, stage="during command", sent=True)
+            if safety.testing():
+                if safety.is_comms_failure(e):
+                    safety.fail_closed(host, e, stage="during command", sent=True)
+                raise  # never fall through to reconnect under testing
             try:
                 _session().ctl.connect()
             except AmigaError as down:
@@ -443,9 +462,10 @@ def _with_screen(fn):
         safety.guard(host)
         try:
             return fn()
+        except UncertainCompletion:
+            raise  # keep testing-mode classification from lower layers
         except (OSError, AmigentdError, AmigaError) as e:
-            if (safety.testing() and safety.is_comms_failure(e) and not safety.held(host)
-                    and not isinstance(e, UncertainCompletion)):
+            if safety.testing() and safety.is_comms_failure(e) and not safety.held(host):
                 safety.fail_closed(host, e, stage="during screen request", sent=True)
             raise
 

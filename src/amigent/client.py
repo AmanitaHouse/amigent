@@ -14,6 +14,9 @@ def join_path(folder: str, name: str) -> str:
 class ExecResult:
     rc: int
     output: str
+    # Set when AmiGent confined the capture file under an authorised RAM: root.
+    artefact: str | None = None
+    cleanup: str | None = None  # removed | retained | uncertain
 
 
 class VolumeFlush:

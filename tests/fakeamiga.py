@@ -61,6 +61,7 @@ class FakeAmiga:
         self.protocol = 4
         self.info: dict[str, str] = {}  # more SYSINFO lines, such as attn_flags
         self.answers: dict[str, tuple[int, str]] = {}  # EXEC: command -> (rc, output)
+        self.last_exec_out: str | None = None  # confined RAM: capture path when arg=1
         self.loaded: list[str] = []  # LOADED lines, answered from protocol 6 on
         # EMU68 (48): None answers emu68=0; else the registers 0xea, 0xeb, 0x1e0 and more lines
         self.emu68: dict[int, int] | None = None
@@ -199,8 +200,23 @@ class FakeAmiga:
             time.sleep(self.op_delay)  # a 7 MHz CPU and a floppy-grade disk say hello
         if cmd == 21:
             where = rd.read(y)
+            scratch = rd.read(h) if (arg & 1) else b""
             if self.exec_delay:
                 time.sleep(self.exec_delay)
+            if arg & 1:
+                out_path = scratch.decode("iso-8859-1")
+                if not out_path.lower().startswith("ram:") or len(out_path) < 5:
+                    return self.fail("exec scratch needs RAM: path")
+                if out_path in self.files or out_path.rstrip("/") in self.dirs:
+                    return self.fail("Objekt existiert bereits", 1)
+                # Simulate capture file lifecycle: create, then remove on success.
+                with self.lock:
+                    self.files[out_path] = b""
+                    self.last_exec_out = out_path
+            elif h:
+                return self.fail("exec scratch needs arg=1")
+            else:
+                self.last_exec_out = None
             copy = re.fullmatch(r'Copy "([^"]+)" TO "([^"]+)" QUIET', path)
             if copy and path not in self.answers:
                 src, dst = copy.groups()
@@ -208,9 +224,13 @@ class FakeAmiga:
                     return self.ok(struct.pack(">iI", 20, 0))
                 with self.lock:
                     self.files[dst] = self.files[src]
+                if arg & 1 and out_path in self.files:
+                    self.files.pop(out_path, None)
                 return self.ok(struct.pack(">iI", 0, 0))
             rc, text = self.answers.get(path, (0, f"ran {path} in {where.decode() or '-'}"))
             out = text.encode("iso-8859-1")
+            if arg & 1 and out_path in self.files:
+                self.files.pop(out_path, None)
             return self.ok(struct.pack(">iI", rc, len(out)) + out)
         if cmd == 22:
             if path not in self.files:

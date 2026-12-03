@@ -58,7 +58,7 @@ class _ScriptedCtl:
         self.closed += 1
         self.connected = False
 
-    def exec(self, command, cd=None, timeout=30):
+    def exec(self, command, cd=None, timeout=30, scratch=None):
         self.execs += 1
         if self._fail_exec is not None:
             err, self._fail_exec = self._fail_exec, None
@@ -728,8 +728,9 @@ def test_stdio_mcp_testing_failure_markers(tmp_path):
     fake.add("SYS:C/Dir", b"dir")
     ctl = Tripwire()
     _child_config(tmp_path, None)
-    mcp = Stdio(_server_env(tmp_path, fake.port, ctl.port,
-                            AMIGENT_TESTING="1", AMIGENT_NO_UPDATE_CHECK="1"))
+    scratch_env = dict(AMIGENT_TESTING="1", AMIGENT_NO_UPDATE_CHECK="1",
+                       AMIGENT_EXEC_SCRATCH="RAM:amigent-tmp/")
+    mcp = Stdio(_server_env(tmp_path, fake.port, ctl.port, **scratch_env))
     try:
         mcp.start()
         tools = {t["name"] for t in mcp.request("tools/list")["result"]["tools"]}
@@ -750,8 +751,7 @@ def test_stdio_mcp_testing_failure_markers(tmp_path):
     dead_port = dead.getsockname()[1]
     dead.close()
     _child_config(tmp_path / "dead", None)
-    mcp2 = Stdio(_server_env(tmp_path / "dead", dead_port, ctl2.port,
-                             AMIGENT_TESTING="1", AMIGENT_NO_UPDATE_CHECK="1"))
+    mcp2 = Stdio(_server_env(tmp_path / "dead", dead_port, ctl2.port, **scratch_env))
     try:
         mcp2.start()
         failed = mcp2.call("amiga_exec", {"command": "Version"})
@@ -776,12 +776,12 @@ def test_stdio_mcp_testing_failure_markers(tmp_path):
 
     # 3. Uncertain completion: drop the socket after transmission has begun
     fake3 = FakeAmiga(exec_delay=3.0)
+    fake3.info = {"exec_scratch": "1"}
     fake3.add("SYS:C/Dir", b"dir")
     fake3.answers["Version"] = (0, "amigaOS")
     ctl3 = Tripwire()
     _child_config(tmp_path / "drop", None)
-    mcp3 = Stdio(_server_env(tmp_path / "drop", fake3.port, ctl3.port,
-                             AMIGENT_TESTING="1", AMIGENT_NO_UPDATE_CHECK="1"))
+    mcp3 = Stdio(_server_env(tmp_path / "drop", fake3.port, ctl3.port, **scratch_env))
     try:
         mcp3.start()
         warm = mcp3.call("amiga_list", {"path": "SYS:"})
@@ -803,6 +803,8 @@ def test_stdio_mcp_testing_failure_markers(tmp_path):
         utext = uncertain["content"][0]["text"]
         assert safety.ERR_UNCERTAIN in utext
         assert safety.ERR_NOT_ATTEMPTED not in utext
+        assert "AMIGENT_EXEC_CLEANUP=uncertain" in utext
+        assert "AMIGENT_EXEC_ARTEFACT=RAM:amigent-tmp/" in utext
     finally:
         mcp3.stop()
         ctl3.close()

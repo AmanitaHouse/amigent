@@ -225,8 +225,10 @@ def _note(line: str) -> bool:
 class _Exec:
     """ctl.exec through the shared lock, for modules that only take a ctl."""
 
-    def exec(self, command: str, timeout: float = 30):
-        return _with_ctl(lambda: _session().ctl.exec(command, timeout=timeout))
+    def exec(self, command: str, timeout: float = 30, scratch: str | None = None):
+        return _with_ctl(
+            lambda: _session().ctl.exec(command, timeout=timeout, scratch=scratch or None)
+        )
 
 
 # Another agent on the same Amiga: said once per session before input, looked up again
@@ -808,16 +810,33 @@ def amiga_find(address: str = "") -> str:
 
 
 @mcp.tool()
-def amiga_exec(command: str, cd: str = "", timeout: float = 30) -> str:
+def amiga_exec(command: str, cd: str = "", timeout: float = 30, scratch: str = "") -> str:
     """Run a short AmigaDOS command and return rc and output.
 
     Blocks the Amiga daemon for everyone until it returns. Use amiga_job for
     anything that may take long, and amiga_start for graphical programs.
+
+    Under AMIGENT_TESTING, AmiGent-managed capture must use an authorised RAM:
+    root (scratch= or AMIGENT_EXEC_SCRATCH). The classic T: capture path is
+    refused. Application writes remain outside this confinement. Successful
+    confined runs report AMIGENT_EXEC_ARTEFACT and AMIGENT_EXEC_CLEANUP=removed;
+    timeouts and communications loss report CLEANUP=uncertain without automatic
+    target cleanup.
     """
     if SLOW_COMMAND.search(command):
         raise AmigaError("recursive scans can block the Amiga for many minutes; use amiga_job")
-    result = _with_ctl(lambda: _session().ctl.exec(command, cd or None, timeout))
-    return f"rc={result.rc}\n{result.output}"
+    result = _with_ctl(
+        lambda: _session().ctl.exec(
+            command, cd or None, timeout, scratch=scratch or None
+        )
+    )
+    head = f"rc={result.rc}"
+    if result.artefact:
+        head += (
+            f"\nAMIGENT_EXEC_ARTEFACT={result.artefact}"
+            f"\nAMIGENT_EXEC_CLEANUP={result.cleanup or 'unknown'}"
+        )
+    return f"{head}\n{result.output}"
 
 
 START_WINDOWS = 30.0  # s: wait_window(new) counts windows opened since a start this recent

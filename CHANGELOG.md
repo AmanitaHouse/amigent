@@ -5,6 +5,18 @@ Versions follow [semver](https://semver.org). The number lives in
 
 ## unreleased
 
+- Controlled temporary storage for AmiGent-managed EXEC capture (Area C): under
+  `AMIGENT_TESTING`, EXEC refuses the classic `T:amigentd-exec-*` path and
+  requires an authorised `RAM:` root via `amiga_exec(scratch=...)` or
+  `AMIGENT_EXEC_SCRATCH`. Daemons advertise `exec_scratch=1` in SYSINFO; older
+  daemons and `amigactld` fail closed (no silent T: fallback). Owned artefact
+  names are `RAM:…/amigent-<token>-<n>.out`; success reports
+  `AMIGENT_EXEC_CLEANUP=removed`, timeouts/communications loss report
+  `CLEANUP=uncertain` with the artefact path and without automatic cleanup
+  traffic. Admission bounds: `AMIGENT_EXEC_MAX_TIMEOUT` (default 120s) and
+  `AMIGENT_EXEC_MAX_OUTPUT` (default 256 KiB). Default interactive EXEC is
+  unchanged. Application-written files remain outside this confinement; live
+  `Assign` of `RAM:` is not resolved in this increment.
 - `amiga_baseline`: restricted SYSINFO/VOLUMES telemetry (target roster vs OS vs
   daemon identity, free RAM in bytes, mounted volumes) without EXEC, agent
   scans or update checks. Available under `AMIGENT_READ_ONLY` and

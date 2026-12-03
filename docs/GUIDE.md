@@ -840,6 +840,9 @@ settings and menu entries; see
 | `AMIGENT_REQUIRE_TLS` | off | `1`: TLS with the pinned certificate or no connection at all, see [Security](#security) |
 | `AMIGENT_READ_ONLY` | off | `1`: the MCP server offers only tools that change nothing, see [Security](#security) |
 | `AMIGENT_TESTING` | off | `1`: no automatic reconnect, repeat, fallback or follow-up after a drop, see [Security](#security) |
+| `AMIGENT_EXEC_SCRATCH` | unset | Authorised `RAM:` root for AmiGent-managed EXEC capture under testing (for example `RAM:amigent-tmp/`); required when `AMIGENT_TESTING` runs `amiga_exec` |
+| `AMIGENT_EXEC_MAX_TIMEOUT` | `120` | Admission clamp for confined EXEC duration (seconds) |
+| `AMIGENT_EXEC_MAX_OUTPUT` | `262144` | Runtime limit for confined EXEC captured output (bytes) |
 | `AMIGENT_GDB` | | `host:port` of WinUAE's GDB server, when not set as `"gdb"` in `amigas.json` |
 | `AMIGENT_WINUAE` | | WinUAE's program, when not set as `"winuae"` in `amigas.json` |
 | `AMIGENT_NO_UPDATE_CHECK` | | `1` stops looking for new releases (also `python -m amigent.update off`) |
@@ -943,6 +946,15 @@ or the close gadget ends it, C clears the log.
   `AMIGENT_TESTING_ERR=unsupported`. Separate processes (`amigent-viewer`,
   `amigent-fleet`, `amigent-setup`) remain outside this process's hold —
   keep them stopped during testing-compatible runs.
+  **Controlled EXEC scratch:** with testing on, AmiGent-managed capture files
+  must use an authorised `RAM:` root (`amiga_exec(..., scratch=)` or
+  `AMIGENT_EXEC_SCRATCH`). The daemon must advertise `exec_scratch=1`; older
+  amigentd builds and `amigactld` fail closed — there is no silent fallback to
+  `T:`. Owned names look like `RAM:…/amigent-<token>-<n>.out`. Success lines
+  include `AMIGENT_EXEC_ARTEFACT=…` and `AMIGENT_EXEC_CLEANUP=removed`;
+  timeout or communications loss report `CLEANUP=uncertain` and do not start
+  automatic cleanup on the target. Writes made by the program you run are not
+  confined by this switch. Live `Assign` of `RAM:` is not verified here.
   With the variable off and no hold, Amigent reconnects and follows up as
   before.
 - What `AMIGENT_REQUIRE_TLS` does not cover: the link to WinUAE's GDB server

@@ -4601,6 +4601,7 @@ static BOOL c_sysinfo(struct link *l)
     t_pair(&t, "debug", debug_on);
     t_pair(&t, "note", 1);  /* NOTE is understood */
     t_pair(&t, "readfrom", 1);  /* READ takes a start offset */
+    t_pair(&t, "exec_scratch", 1);  /* EXEC arg=1: capture under a RAM: path from the PC */
     t_pair(&t, "loaded", 1);  /* protocol 6: LOADED, PEEK, TASKS, TASKCTL, TRACE */
 #ifdef AMIGENT_APOLLO
     t_pair(&t, "trace", 0);  /* TRACE set refused on Apollo/68080 until validated */
@@ -4690,8 +4691,16 @@ struct run {
     LONG rc, err;
     BPTR dir;
     char *line;
-    char name[32], out[48];
+    char name[32], out[96];  /* T:amigentd-exec-N or a host-chosen RAM:... path */
 };
+
+/* EXEC arg=1 only accepts a capture path under the RAM: volume name. Live
+ * Assign redirection of RAM: is not resolved here. */
+static BOOL ram_volume_path(const char *p)
+{
+    return p && (p[0] == 'R' || p[0] == 'r') && (p[1] == 'A' || p[1] == 'a') &&
+           (p[2] == 'M' || p[2] == 'm') && p[3] == ':' && p[4] != 0;
+}
 
 /* Where commands are looked for when no Shell gave us a path, as the
  * Startup-Sequence sets it; C: comes last anyway. */
@@ -4827,27 +4836,32 @@ static BOOL send_output(struct link *l, struct run *r)
     return alive;
 }
 
-static BOOL c_exec(struct link *l, UWORD len, UWORD dir_len, UWORD secs)
+static BOOL c_exec(struct link *l, UBYTE arg, UWORD len, UWORD dir_len, UWORD secs, UWORD scratch_len)
 {
     struct Library *SocketBase = l->base;
-    struct run *r = AllocVec(sizeof(*r) + len + dir_len + 2, MEMF_CLEAR);
+    struct run *r = AllocVec(sizeof(*r) + len + dir_len + scratch_len + 3, MEMF_CLEAR);
     struct Process *proc;
     struct Task *shell;
-    char *dir;
+    char *dir, *scratch;
     ULONG start = now_ms(), n;
     LONG left;
     BOOL quitting = FALSE, alive;
+    BPTR clash;
 
     if (!r)
-        return l_skip(l, len + dir_len, IO_SECONDS) && c_fault(l, ERROR_NO_FREE_STORE);
+        return l_skip(l, len + dir_len + scratch_len, IO_SECONDS) &&
+               c_fault(l, ERROR_NO_FREE_STORE);
     r->line = (char *)(r + 1);
     dir = r->line + len + 1;
-    if (!l_recv(l, r->line, len, IO_SECONDS) || !l_recv(l, dir, dir_len, IO_SECONDS)) {
+    scratch = dir + dir_len + 1;
+    if (!l_recv(l, r->line, len, IO_SECONDS) || !l_recv(l, dir, dir_len, IO_SECONDS) ||
+        (scratch_len && !l_recv(l, scratch, scratch_len, IO_SECONDS))) {
         FreeVec(r);
         return FALSE;
     }
     r->line[len] = 0;
     dir[dir_len] = 0;
+    scratch[scratch_len] = 0;
     mon_say('C', "exec", r->line);
     if (dir_len && !(r->dir = Lock(dir, SHARED_LOCK))) {
         left = IoErr();
@@ -4858,8 +4872,26 @@ static BOOL c_exec(struct link *l, UWORD len, UWORD dir_len, UWORD secs)
     n = next_run();
     strcpy(r->name, "amigentd exec ");
     dec(r->name + strlen(r->name), n);
-    strcpy(r->out, "T:amigentd-exec-");
-    dec(r->out + strlen(r->out), n);
+    if (arg & 1) {
+        /* Host-chosen capture file under RAM:; refuse anything else. */
+        if (scratch_len < 5 || scratch_len >= sizeof(r->out) || !ram_volume_path(scratch)) {
+            free_run(r);
+            return c_fail(l, 1, "exec scratch needs RAM: path");
+        }
+        strcpy(r->out, scratch);
+        if ((clash = Lock(r->out, SHARED_LOCK))) {
+            UnLock(clash);
+            free_run(r);
+            return c_fault(l, ERROR_OBJECT_EXISTS);
+        }
+    } else {
+        if (scratch_len) {
+            free_run(r);
+            return c_fail(l, 1, "exec scratch needs arg=1");
+        }
+        strcpy(r->out, "T:amigentd-exec-");
+        dec(r->out + strlen(r->out), n);
+    }
     if ((r->sig = AllocSignal(-1)) < 0) {
         free_run(r);
         return c_fault(l, ERROR_NO_FREE_STORE);
@@ -8870,7 +8902,7 @@ static BOOL chan_command(struct link *l, const UBYTE *c)
     case CMD_CHANNEL:
         return c_ok(l);
     case CMD_EXEC:
-        return c_exec(l, x, y, w);
+        return c_exec(l, c[1], x, y, w, h);
     case CMD_READ_FILE:
         return c_read(l, x, c[1] & 1 ? (ULONG)w << 16 | h : 0);
     case CMD_WRITE_FILE:

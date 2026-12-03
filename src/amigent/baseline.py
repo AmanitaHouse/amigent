@@ -121,13 +121,22 @@ def build_report(*, host_id: str, host_name: str, host_address: str,
         unavailable.append("daemon.protocol")
     else:
         daemon["protocol"] = protocol
+    # Path (self) and protocol are not the installed amigentd binary revision.
+    unavailable.append("daemon.revision")
+    daemon["revision"] = {
+        "status": "unavailable",
+        "note": "Neither SYSINFO self= (install path) nor the handshake protocol "
+                "number identifies the daemon binary revision.",
+    }
 
     side_effects = [
-        "Opening a command channel may issue SYSINFO once so the host can learn "
-        "packing rates (policy.learn); on protocol 5+ the daemon may measure "
-        "deflate/inflate rates once per boot on that first SYSINFO.",
-        "Each request may send COMPRESS when the host packing level changed "
-        "(_sync_packing); that is not EXEC and creates no scratch files.",
+        "Wire scope for this tool: command-channel open (hello/auth/CMD_CHANNEL), "
+        "optional connect-time SYSINFO for packing-rate learning (policy.learn), "
+        "SYSINFO and VOLUMES for the report, and COMPRESS when the host packing "
+        "level changes (_sync_packing). No EXEC, NOTE, DIR, screen client, agent "
+        "scans or update checks.",
+        "On protocol 5+ the daemon may measure deflate/inflate rates once per "
+        "boot on the first SYSINFO (documented residual effect).",
     ]
     if packing_policy_known is False:
         side_effects.append(

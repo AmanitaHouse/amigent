@@ -77,9 +77,13 @@ def test_build_report_separates_identities_and_marks_missing():
     assert "memory.total_free" in report["unavailable"]
     assert report["daemon"]["protocol"] == 6
     assert report["daemon"]["sysinfo"]["self"] == "PROGDIR:amigentd"
+    assert report["daemon"]["revision"]["status"] == "unavailable"
+    assert "daemon.revision" in report["unavailable"]
     assert report["volumes"][0]["free_bytes"] == 2
     assert report["assignments"]["status"] == "not_provided"
     assert any("SYSINFO" in line for line in report["side_effects"])
+    assert any("COMPRESS" in line for line in report["side_effects"])
+    assert any("NOTE" in line for line in report["side_effects"])
 
 
 def test_zero_chip_free_is_kept_not_treated_as_missing():
@@ -108,10 +112,69 @@ def test_amiga_baseline_success_and_no_exec(fake_world, monkeypatch):
     assert report["volumes"][0]["name"] == "RAM Disk:"
     assert report["daemon"]["protocol"] == 6
     assert report["daemon"]["sysinfo"]["self"] == "SYS:WBStartup/amigentd"
+    assert report["daemon"]["revision"]["status"] == "unavailable"
     assert report["target"]["name"] == "Box"
     assert EXEC not in fake.counts
     assert SYSINFO in fake.counts
     assert VOLUMES in fake.counts
+
+
+def test_baseline_connects_only_inside_with_ctl(fake_world, monkeypatch):
+    fake, session = fake_world
+    assert session.ctl.backend is None
+    seen = []
+    real = server._with_ctl
+
+    def wrap(fn):
+        seen.append(session.ctl.backend)
+        return real(fn)
+
+    monkeypatch.setattr(server, "_with_ctl", wrap)
+    monkeypatch.setattr(server.machines, "identity", lambda h: "id-box")
+    monkeypatch.setattr(server.machines, "name_of", lambda h: "Box")
+    monkeypatch.setattr(server.machines, "address", lambda h: "192.0.2.10")
+    with bound(session):
+        server.amiga_baseline()
+    assert seen == [None]
+    assert session.ctl.backend is not None
+
+
+def test_baseline_never_sends_note(fake_world, monkeypatch):
+    from amigent.channel import NOTE
+
+    fake, session = fake_world
+    fake.protocol = 6
+    fake.info["note"] = "1"
+    monkeypatch.setattr(server.machines, "identity", lambda h: "id-box")
+    monkeypatch.setattr(server.machines, "name_of", lambda h: "Box")
+    monkeypatch.setattr(server.machines, "address", lambda h: "192.0.2.10")
+    with bound(session):
+        json.loads(server.amiga_baseline())
+    assert NOTE not in fake.counts
+
+
+def test_baseline_machine_label_and_outdated_stay_inside_json(monkeypatch, fake_world):
+    fake, session = fake_world
+    label = "Box (192.0.2.10)"
+    monkeypatch.setattr(server.sessions, "resolve",
+                        lambda machine="": (session, label if machine else ""))
+    monkeypatch.setattr(server.machines, "identity", lambda h: "id-box")
+    monkeypatch.setattr(server.machines, "name_of", lambda h: "Box")
+    monkeypatch.setattr(server.machines, "address", lambda h: "192.0.2.10")
+    monkeypatch.setattr(server, "pc_outdated", lambda protocol: "PC Amigent is older than amigentd")
+    token = active.set(None)
+    try:
+        result = asyncio.run(server.mcp.call_tool(
+            "amiga_baseline", {"machine": "Box"}))
+        text = _tool_text(result)
+        assert not text.lstrip().startswith("Note:")
+        assert not text.lstrip().startswith("Box")
+        report = json.loads(text)
+        assert report["machine_label"] == label
+        assert report["client_warning"] == "PC Amigent is older than amigentd"
+        assert report["volumes"]
+    finally:
+        active.reset(token)
 
 
 def test_amiga_baseline_exposed_in_read_only_and_testing(monkeypatch):
@@ -242,4 +305,75 @@ def test_unsupported_protocol_fields_listed(fake_world, monkeypatch):
     assert report["os"]["kickstart"] == "40.60"
     assert "daemon.sysinfo.loaded" in report["unavailable"]
     assert "daemon.sysinfo.poke" in report["unavailable"]
+    assert "daemon.revision" in report["unavailable"]
     assert "assignments" in report and report["assignments"]["status"] == "not_provided"
+
+
+def test_stdio_read_only_and_testing_baseline(tmp_path):
+    """Actual stdio MCP under combined READ_ONLY+TESTING with a loopback FakeAmiga."""
+    import socket
+
+    from amigent.channel import CMD_CHANNEL, COMPRESS, NOTE
+    from test_mcp_safety import Stdio, Tripwire, _child_config, _server_env
+
+    fake = FakeAmiga()
+    fake.protocol = 6
+    fake.info = {
+        "kickstart": "47.115", "os": "ApolloOS", "chip_free": "100",
+        "self": "SYS:WBStartup/amigentd", "note": "1", "deflate_fast": "50",
+    }
+    fake.volume_lines = ["RAM Disk:\t1\t2\t3\t512"]
+    fake.add("SYS:C/Dir", b"dir")
+    ctl = Tripwire()
+    _child_config(tmp_path, None)
+    env = _server_env(tmp_path, fake.port, ctl.port,
+                      AMIGENT_READ_ONLY="1", AMIGENT_TESTING="1",
+                      AMIGENT_NO_UPDATE_CHECK="1")
+    mcp = Stdio(env)
+    try:
+        mcp.start()
+        tools = {t["name"] for t in mcp.request("tools/list")["result"]["tools"]}
+        assert tools == (server.READ_ONLY_TOOLS & server.TESTING_TOOLS)
+        assert "amiga_baseline" in tools
+        assert "amiga_exec" not in tools
+
+        listed = mcp.call("amiga_baseline", {})
+        assert not listed.get("isError")
+        report = json.loads(listed["content"][0]["text"])
+        assert report["os"]["kickstart"] == "47.115"
+        assert report["memory"]["chip_free"] == 100
+        assert report["volumes"][0]["name"] == "RAM Disk:"
+        assert report["daemon"]["revision"]["status"] == "unavailable"
+        assert EXEC not in fake.counts
+        assert NOTE not in fake.counts
+        assert SYSINFO in fake.counts
+        assert VOLUMES in fake.counts
+        assert set(fake.counts) <= {CMD_CHANNEL, SYSINFO, VOLUMES, COMPRESS}
+
+        # Communications failure markers through the same stdio session.
+    finally:
+        mcp.stop()
+        ctl.close()
+        fake.close()
+
+    dead = socket.socket()
+    dead.bind(("127.0.0.1", 0))
+    dead_port = dead.getsockname()[1]
+    dead.close()
+    ctl2 = Tripwire()
+    _child_config(tmp_path / "fail", None)
+    mcp2 = Stdio(_server_env(tmp_path / "fail", dead_port, ctl2.port,
+                             AMIGENT_READ_ONLY="1", AMIGENT_TESTING="1",
+                             AMIGENT_NO_UPDATE_CHECK="1"))
+    try:
+        mcp2.start()
+        failed = mcp2.call("amiga_baseline", {})
+        assert failed.get("isError")
+        text = failed["content"][0]["text"]
+        assert safety.ERR_NOT_ATTEMPTED in text or safety.ERR_UNCERTAIN in text
+        held = mcp2.call("amiga_baseline", {})
+        assert held.get("isError")
+        assert safety.ERR_HELD in held["content"][0]["text"]
+    finally:
+        mcp2.stop()
+        ctl2.close()

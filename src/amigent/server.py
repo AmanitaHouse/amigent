@@ -277,6 +277,10 @@ def _outdated_note() -> str:
     return f"Note: {text}\n" if text else ""
 
 
+# Tools whose MCP result must remain parseable JSON (no human prefix/suffix).
+JSON_RESULT_TOOLS = frozenset({"amiga_baseline"})
+
+
 def _noted(fn):
     import functools
     import inspect
@@ -287,17 +291,19 @@ def _noted(fn):
     @functools.wraps(fn)
     def run(*args, **kwargs):
         line = note_line(fn.__name__, kwargs, defaults)
-        sent = _note(line)
+        # Baseline never sends target-directed monitor lines, in any mode.
+        skip_note = fn.__name__ in JSON_RESULT_TOOLS
+        sent = False if skip_note else _note(line)
         ok = False
         try:
             result = fn(*args, **kwargs)
             ok = True
         finally:
-            if not sent:  # the tool may have brought the link up
+            if not skip_note and not sent:  # the tool may have brought the link up
                 _note(line)
             if fn.__name__ not in UNJOURNALED and not READ_ONLY:
                 diary.add(_amiga_name(), line, ok)
-        if isinstance(result, str):
+        if isinstance(result, str) and fn.__name__ not in JSON_RESULT_TOOLS:
             result = _outdated_note() + result
         if fn.__name__ in INPUT_TOOLS:
             warn = _others_note()
@@ -376,6 +382,15 @@ def _tool_noted(*args, **kwargs):
                     raise AmigaError(f"{label}: {e}", getattr(e, "code", None)) from e
             if not label:
                 return result
+            if isinstance(result, str) and fn.__name__ in JSON_RESULT_TOOLS:
+                # Keep the payload parseable: embed the roster label inside JSON.
+                try:
+                    payload = json.loads(result)
+                except ValueError:
+                    return f"{label}:\n{result}"
+                if isinstance(payload, dict):
+                    payload["machine_label"] = label
+                    return json.dumps(payload, indent=1)
             if isinstance(result, str):
                 return f"{label}:\n{result}"
             return [label, *result] if isinstance(result, list) else result
@@ -529,6 +544,8 @@ def amiga_baseline() -> str:
     scan for other agents, check for updates, or open arbitrary memory. Missing
     fields are listed under unavailable. Target roster identity, OS identity and
     daemon identity are separate sections — absent values are not invented.
+    The result is always a single JSON object (machine labels and client
+    warnings are fields inside it, never a human-readable prefix).
 
     Residual side effects (documented in the JSON): connect may issue SYSINFO so
     packing rates can be learned; protocol 5+ daemons may measure deflate rates
@@ -537,29 +554,37 @@ def amiga_baseline() -> str:
     """
     from . import baseline as baseline_mod
 
-    backend = getattr(_session().ctl, "backend", None)
-    policy = getattr(backend, "policy", None) if backend is not None else None
-    packing_known = None if policy is None else bool(getattr(policy, "known", False))
+    def collect():
+        # Resolve methods only inside the exclusive guard: Commands.__getattr__
+        # would otherwise connect before _with_ctl takes the lock.
+        ctl = _session().ctl
+        backend = getattr(ctl, "backend", None)
+        policy = getattr(backend, "policy", None) if backend is not None else None
+        # False when no channel yet or rates unknown: connect-time SYSINFO may measure.
+        packing_known = bool(policy is not None and getattr(policy, "known", False))
+        info = ctl.sysinfo()
+        volumes = ctl.volumes()
+        backend = getattr(ctl, "backend", None)
+        protocol = getattr(backend, "protocol", None) if backend is not None else None
+        if not isinstance(protocol, int):
+            protocol = None
+        host = _session().host
+        report = baseline_mod.build_report(
+            host_id=machines.identity(host) or host,
+            host_name=machines.name_of(host),
+            host_address=machines.address(host) or "",
+            protocol=protocol,
+            info={str(k): str(v) for k, v in info.items()},
+            volumes=volumes,
+            packing_policy_known=packing_known,
+        )
+        # Outdated-client warning stays inside JSON (never a text prefix).
+        outdated = pc_outdated(protocol or 0)
+        if outdated:
+            report["client_warning"] = outdated
+        return report
 
-    info = _with_ctl(_session().ctl.sysinfo)
-    volumes = _with_ctl(_session().ctl.volumes)
-    # Protocol is known only after the channel has connected.
-    backend = getattr(_session().ctl, "backend", None)
-    protocol = getattr(backend, "protocol", None) if backend is not None else None
-    if not isinstance(protocol, int):
-        protocol = None
-
-    host = _session().host
-    report = baseline_mod.build_report(
-        host_id=machines.identity(host) or host,
-        host_name=machines.name_of(host),
-        host_address=machines.address(host) or "",
-        protocol=protocol,
-        info={str(k): str(v) for k, v in info.items()},
-        volumes=volumes,
-        packing_policy_known=packing_known,
-    )
-    return json.dumps(report, indent=1)
+    return json.dumps(_with_ctl(collect), indent=1)
 
 
 @mcp.tool()

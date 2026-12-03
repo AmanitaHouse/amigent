@@ -9,8 +9,11 @@ Versions follow [semver](https://semver.org). The number lives in
   daemon identity, free RAM in bytes, mounted volumes) without EXEC, agent
   scans or update checks. Available under `AMIGENT_READ_ONLY` and
   `AMIGENT_TESTING`. Missing fields are listed; live assignments/`T:` are not
-  resolved in this increment. Connect-time packing-rate learning is documented
-  in the result.
+  resolved in this increment. The MCP result is always a single JSON object
+  (machine labels and outdated-client warnings are fields, never text prefixes);
+  monitor NOTE lines are never sent for baseline; daemon binary revision stays
+  explicitly unavailable. Connect-time packing-rate learning and COMPRESS sync
+  remain documented residual effects.
 - `AMIGENT_TESTING=1`: after a communications loss, do not reconnect, repeat,
   fall back to `amigactld`, rediscover on the LAN, probe plain diagnostic
   ports, or follow up with `amiga_status` / further follower polls. Report

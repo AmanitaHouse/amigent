@@ -66,6 +66,40 @@ static BOOL amigent_scratch_no_dotdot(const char *p)
     return TRUE;
 }
 
+/* Avoid libc strstr/strrchr/strncmp — Apollo amigentd links -nostdlib. */
+static BOOL amigent_scratch_has_double_slash(const char *p)
+{
+    while (p[0] && p[1]) {
+        if (p[0] == '/' && p[1] == '/')
+            return TRUE;
+        p++;
+    }
+    return FALSE;
+}
+
+static const char *amigent_scratch_last_slash(const char *p)
+{
+    const char *last = 0;
+
+    while (*p) {
+        if (*p == '/')
+            last = p;
+        p++;
+    }
+    return last;
+}
+
+static BOOL amigent_scratch_prefix8(const char *p, const char *lit8)
+{
+    int i;
+
+    for (i = 0; i < 8; i++) {
+        if (p[i] != lit8[i])
+            return FALSE;
+    }
+    return TRUE;
+}
+
 /*
  * Confined capture paths must be: RAM:<root>/amigent-<hex-or-dash-id>/out
  * Fills dir (exclusive namespace) and leaf ("out"). Returns FALSE if invalid.
@@ -84,11 +118,11 @@ static BOOL amigent_scratch_path_ok(const char *path, char *dir, int dir_max,
     if (n < 12 || n > AMIGENT_SCRATCH_PATH_MAX)
         return FALSE;
     body = path + 4;
-    if (body[0] == '/' || strchr(body, ':') || strstr(body, "//"))
+    if (body[0] == '/' || strchr(body, ':') || amigent_scratch_has_double_slash(body))
         return FALSE;
     if (!amigent_scratch_no_dotdot(path))
         return FALSE;
-    slash = strrchr(path, '/');
+    slash = amigent_scratch_last_slash(path);
     if (!slash || strcmp(slash + 1, "out") != 0)
         return FALSE;
     dir_len = (int)(slash - path);
@@ -103,7 +137,7 @@ static BOOL amigent_scratch_path_ok(const char *path, char *dir, int dir_max,
     else
         prev = path + 4;
     seg_len = (int)(slash - prev);
-    if (seg_len < 8 || strncmp(prev, "amigent-", 8) != 0)
+    if (seg_len < 8 || !amigent_scratch_prefix8(prev, "amigent-"))
         return FALSE;
     for (i = 8; i < seg_len; i++) {
         char c = prev[i];

@@ -4725,9 +4725,20 @@ static BOOL ram_device_is_volatile(void)
             buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
         }
         buf[n] = 0;
-        if (strstr(buf, "ram-handler") || strstr(buf, "ramhandler") ||
-            (strstr(buf, "ram") && strstr(buf, "handler")))
-            ok = TRUE;
+        /* Manual scan: Apollo amigentd is -nostdlib (no strstr). */
+        {
+            int has_ram = 0, has_handler = 0, j;
+            for (j = 0; buf[j]; j++) {
+                if (buf[j] == 'r' && buf[j + 1] == 'a' && buf[j + 2] == 'm')
+                    has_ram = 1;
+                if (buf[j] == 'h' && buf[j + 1] == 'a' && buf[j + 2] == 'n' &&
+                    buf[j + 3] == 'd' && buf[j + 4] == 'l' && buf[j + 5] == 'e' &&
+                    buf[j + 6] == 'r')
+                    has_handler = 1;
+            }
+            if (has_ram && has_handler)
+                ok = TRUE;
+        }
         break;
     }
     UnLockDosList(LDF_DEVICES | LDF_READ);

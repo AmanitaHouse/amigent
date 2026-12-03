@@ -840,9 +840,10 @@ settings and menu entries; see
 | `AMIGENT_REQUIRE_TLS` | off | `1`: TLS with the pinned certificate or no connection at all, see [Security](#security) |
 | `AMIGENT_READ_ONLY` | off | `1`: the MCP server offers only tools that change nothing, see [Security](#security) |
 | `AMIGENT_TESTING` | off | `1`: no automatic reconnect, repeat, fallback or follow-up after a drop, see [Security](#security) |
-| `AMIGENT_EXEC_SCRATCH` | unset | Authorised `RAM:` root for AmiGent-managed EXEC capture under testing (for example `RAM:amigent-tmp/`); required when `AMIGENT_TESTING` runs `amiga_exec` |
-| `AMIGENT_EXEC_MAX_TIMEOUT` | `120` | Admission clamp for confined EXEC duration (seconds) |
-| `AMIGENT_EXEC_MAX_OUTPUT` | `262144` | Runtime limit for confined EXEC captured output (bytes) |
+| `AMIGENT_EXEC_SCRATCH` | unset | Authorised `RAM:` root for AmiGent-managed EXEC capture (for example `RAM:amigent-tmp/`) |
+| `AMIGENT_EXEC_VOLATILE_OK` | unset | Operator attestation that the scratch root is on genuine volatile `RAM:` (ram-handler); required for confined EXEC |
+| `AMIGENT_EXEC_MAX_TIMEOUT` | `120` | Admission clamp for confined EXEC duration (whole seconds; unlimited/None refused) |
+| `AMIGENT_EXEC_MAX_OUTPUT` | `262144` | Post-completion capture size bound (bytes); growth during the run remains a C-REQ-3 residual |
 | `AMIGENT_GDB` | | `host:port` of WinUAE's GDB server, when not set as `"gdb"` in `amigas.json` |
 | `AMIGENT_WINUAE` | | WinUAE's program, when not set as `"winuae"` in `amigas.json` |
 | `AMIGENT_NO_UPDATE_CHECK` | | `1` stops looking for new releases (also `python -m amigent.update off`) |

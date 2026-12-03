@@ -817,11 +817,13 @@ def amiga_exec(command: str, cd: str = "", timeout: float = 30, scratch: str = "
     anything that may take long, and amiga_start for graphical programs.
 
     Under AMIGENT_TESTING, AmiGent-managed capture must use an authorised RAM:
-    root (scratch= or AMIGENT_EXEC_SCRATCH). The classic T: capture path is
-    refused. Application writes remain outside this confinement. Successful
-    confined runs report AMIGENT_EXEC_ARTEFACT and AMIGENT_EXEC_CLEANUP=removed;
-    timeouts and communications loss report CLEANUP=uncertain without automatic
-    target cleanup.
+    root (scratch= or AMIGENT_EXEC_SCRATCH) with AMIGENT_EXEC_VOLATILE_OK=1.
+    Classic T: capture is refused. Application writes remain outside this
+    confinement. Results include AMIGENT_EXEC_ARTEFACT and AMIGENT_EXEC_CLEANUP
+    from the daemon when known (never invented as removed); timeouts and
+    communications loss report CLEANUP=uncertain without automatic cleanup.
+    AMIGENT_EXEC_CREQ3=growth_during_run marks the residual unbounded growth
+    during SystemTags capture.
     """
     if SLOW_COMMAND.search(command):
         raise AmigaError("recursive scans can block the Amiga for many minutes; use amiga_job")

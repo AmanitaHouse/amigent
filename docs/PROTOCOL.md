@@ -472,7 +472,7 @@ else.
 
 | nr | command | arg | fields | payload | success returns |
 |---|---|---|---|---|---|
-| 21 | EXEC | 0 = classic `T:` capture; 1 = capture under a host-chosen `RAM:` path (`exec_scratch=1` in SYSINFO) | x = command length, y = directory length, w = timeout in seconds, 0 = none; when arg=1, h = capture-path length | command, directory[, capture path] | `i32 return code`, `u32 length`, output |
+| 21 | EXEC | 0 = classic `T:` capture; 1 = confined `RAM:…/amigent-<id>/out` (`exec_scratch=1`) | x = command length, y = directory length, w = timeout seconds (**required ≥ 1** when arg=1); when arg=1, h = capture-path length | command, directory[, capture path, `u32` max bytes] | classic: `i32 rc`, `u32 length`, output; confined: `i32 rc`, `u8 cleanup`, `u32 length`, output |
 | 22 | READ | 1 = from w/h (1.3.0, `readfrom=1` in SYSINFO) | x = path length, w/h = first byte high/low | path | `u32 size` (what follows), data |
 | 23 | WRITE | 1 = append | x = path length, w/h = size high/low | path, data | |
 | 24 | DIR | | x = path length | path | text |

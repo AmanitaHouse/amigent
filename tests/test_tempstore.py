@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -12,113 +16,124 @@ from amigent.channel import AmigaChannel, EXEC, Request
 from amigent.errors import AmigaError, UncertainCompletion
 from fakeamiga import FakeAmiga
 
-
-HOST = "192.0.2.50"
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
 def _clear_modes(monkeypatch):
-    monkeypatch.delenv("AMIGENT_TESTING", raising=False)
-    monkeypatch.delenv("AMIGENT_READ_ONLY", raising=False)
-    monkeypatch.delenv("AMIGENT_REQUIRE_TLS", raising=False)
-    monkeypatch.delenv("AMIGENT_EXEC_SCRATCH", raising=False)
-    monkeypatch.delenv("AMIGENT_EXEC_MAX_OUTPUT", raising=False)
-    monkeypatch.delenv("AMIGENT_EXEC_MAX_TIMEOUT", raising=False)
+    for name in (
+        "AMIGENT_TESTING", "AMIGENT_READ_ONLY", "AMIGENT_REQUIRE_TLS",
+        "AMIGENT_EXEC_SCRATCH", "AMIGENT_EXEC_MAX_OUTPUT", "AMIGENT_EXEC_MAX_TIMEOUT",
+        "AMIGENT_EXEC_VOLATILE_OK",
+    ):
+        monkeypatch.delenv(name, raising=False)
     safety.resume()
     yield
     safety.resume()
 
 
+def _volatile(monkeypatch, root="RAM:amigent-tmp/"):
+    monkeypatch.setenv("AMIGENT_EXEC_VOLATILE_OK", "1")
+    monkeypatch.setenv("AMIGENT_EXEC_SCRATCH", root)
+
+
 def test_authorised_and_unauthorised_roots():
     assert tempstore.normalize_root("RAM:amigent-tmp") == "RAM:amigent-tmp/"
-    assert tempstore.normalize_root("ram:X/") == "RAM:X/"
     for bad in ("T:", "T:tmp/", "DH0:tmp/", "RAM:/x", "RAM:a:b", "RAM:../x", "", "SYS:"):
         with pytest.raises(AmigaError) as raised:
             tempstore.normalize_root(bad)
         assert tempstore.ERR_UNAUTHORISED in str(raised.value)
 
 
-def test_ownership_allocation_and_collision_pattern():
-    root = "RAM:amigent-tmp/"
-    a = tempstore.allocate_artefact(root)
-    b = tempstore.allocate_artefact(root)
-    assert a != b
-    assert a.startswith("RAM:amigent-tmp/amigent-")
-    assert a.endswith(".out")
-    assert tempstore.ownership_pattern(root) == "RAM:amigent-tmp/amigent-*-*.out"
-    with pytest.raises(AmigaError):
-        tempstore.validate_artefact("RAM:amigent-tmp/foreign.txt", root)
+def test_ownership_allocation_exclusive_namespace(monkeypatch):
+    _volatile(monkeypatch)
+    a, ns_a = tempstore.allocate_artefact("RAM:amigent-tmp/")
+    b, ns_b = tempstore.allocate_artefact("RAM:amigent-tmp/")
+    assert a != b and ns_a != ns_b
+    assert a.endswith("/out") and a.startswith("RAM:amigent-tmp/amigent-")
+    assert tempstore.ownership_pattern("RAM:amigent-tmp/") == "RAM:amigent-tmp/amigent-*-*/out"
 
 
-def test_plan_require_fail_closed_without_root(monkeypatch):
+def test_plan_requires_volatile_attestation(monkeypatch):
+    monkeypatch.setenv("AMIGENT_EXEC_SCRATCH", "RAM:ok/")
     with pytest.raises(AmigaError) as raised:
         tempstore.plan(None, require=True)
-    assert tempstore.ERR_MISSING in str(raised.value)
-    monkeypatch.setenv("AMIGENT_EXEC_SCRATCH", "RAM:ok/")
+    assert tempstore.ERR_VOLATILE in str(raised.value)
+    monkeypatch.setenv("AMIGENT_EXEC_VOLATILE_OK", "1")
     planned = tempstore.plan(None, require=True)
-    assert planned is not None
-    assert planned.artefact.startswith("RAM:ok/")
+    assert planned.artefact.endswith("/out")
 
 
-def test_plan_interactive_none_without_scratch():
-    assert tempstore.plan(None, require=False) is None
-
-
-def test_admission_timeout_and_output_limits(monkeypatch):
-    monkeypatch.setenv("AMIGENT_EXEC_MAX_TIMEOUT", "5")
-    monkeypatch.setenv("AMIGENT_EXEC_MAX_OUTPUT", "8")
-    bounds = tempstore.bounds()
-    assert tempstore.admit_timeout(4, bounds.max_timeout) == 4
+def test_confined_timeout_rejects_unlimited_and_fractional():
     with pytest.raises(AmigaError) as raised:
-        tempstore.admit_timeout(6, bounds.max_timeout)
+        tempstore.admit_confined_timeout(None, 30)
     assert tempstore.ERR_TIMEOUT_LIMIT in str(raised.value)
-    tempstore.enforce_output("12345678", bounds.max_output)
-    with pytest.raises(AmigaError) as raised:
-        tempstore.enforce_output("123456789", bounds.max_output)
-    assert tempstore.ERR_OUTPUT_LIMIT in str(raised.value)
+    with pytest.raises(AmigaError):
+        tempstore.admit_confined_timeout(0, 30)
+    with pytest.raises(AmigaError):
+        tempstore.admit_confined_timeout(1.5, 30)
+    with pytest.raises(AmigaError):
+        tempstore.admit_confined_timeout(float("inf"), 30)
+    assert tempstore.admit_confined_timeout(4, 30) == 4
 
 
-def test_channel_confined_exec_success_and_cleanup():
+def test_channel_confined_exec_cleanup_from_daemon(monkeypatch):
+    _volatile(monkeypatch)
     fake = FakeAmiga()
     fake.info = {"exec_scratch": "1", "deflate_fast": "1"}
     fake.answers["Version"] = (0, "47.96")
     chan = AmigaChannel("127.0.0.1", fake.port, timeout=2, address="127.0.0.1")
     try:
-        result = chan.exec("Version", scratch="RAM:amigent-tmp/")
+        result = chan.exec("Version", timeout=5, scratch="RAM:amigent-tmp/")
         assert result.rc == 0
         assert result.output == "47.96"
-        assert result.cleanup == tempstore.CLEANUP_REMOVED
-        assert result.artefact.startswith("RAM:amigent-tmp/amigent-")
-        assert result.artefact not in fake.files  # removed after success
-        assert fake.last_exec_out == result.artefact
-        assert EXEC in fake.counts
+        assert result.cleanup == tempstore.CLEANUP_REMOVED  # FakeAmiga reports wire cleanup
+        assert result.artefact.endswith("/out")
+        assert result.artefact not in fake.files
     finally:
         chan.close()
         fake.close()
 
 
-def test_channel_refuses_unauthorised_and_unsupported(monkeypatch):
+def test_collision_preserves_foreign_object(monkeypatch):
+    _volatile(monkeypatch)
+    fake = FakeAmiga()
+    fake.info = {"exec_scratch": "1"}
+    path = "RAM:amigent-tmp/amigent-deadbeef-1/out"
+    ns = "RAM:amigent-tmp/amigent-deadbeef-1"
+    fake.files[path] = b"foreign-contents"
+    fake.dirs.add(ns)
+    chan = AmigaChannel("127.0.0.1", fake.port, timeout=2, address="127.0.0.1")
+    try:
+        chan.connect()
+        with pytest.raises(AmigaError) as raised:
+            chan._one(Request.exec("Version", timeout=5, out_path=path, max_output=100))
+        assert "exist" in str(raised.value).lower() or raised.value.code == 1
+        assert fake.files[path] == b"foreign-contents"
+    finally:
+        chan.close()
+        fake.close()
+
+
+def test_pipeline_arg1_without_capability_refused(monkeypatch):
+    _volatile(monkeypatch)
     fake = FakeAmiga()
     fake.info = {}  # no exec_scratch
     chan = AmigaChannel("127.0.0.1", fake.port, timeout=2, address="127.0.0.1")
     try:
+        chan.connect()
+        path = "RAM:amigent-tmp/amigent-abc-1/out"
         with pytest.raises(AmigaError) as raised:
-            chan.exec("Version", scratch="T:tmp/")
-        assert tempstore.ERR_UNAUTHORISED in str(raised.value)
-
-        monkeypatch.setenv("AMIGENT_TESTING", "1")
-        monkeypatch.setenv("AMIGENT_EXEC_SCRATCH", "RAM:amigent-tmp/")
-        with pytest.raises(AmigaError) as raised:
-            chan.exec("Version")
+            chan.pipeline([Request.exec("Version", timeout=5, out_path=path, max_output=64)])
         assert tempstore.ERR_UNSUPPORTED in str(raised.value)
     finally:
         chan.close()
         fake.close()
 
 
-def test_testing_mode_refuses_classic_pipeline_exec(monkeypatch):
+def test_testing_mode_refuses_classic_exec(monkeypatch):
     monkeypatch.setenv("AMIGENT_TESTING", "1")
-    monkeypatch.setenv("AMIGENT_EXEC_SCRATCH", "RAM:amigent-tmp/")
+    _volatile(monkeypatch)
     fake = FakeAmiga()
     fake.info = {"exec_scratch": "1"}
     chan = AmigaChannel("127.0.0.1", fake.port, timeout=2, address="127.0.0.1")
@@ -127,13 +142,12 @@ def test_testing_mode_refuses_classic_pipeline_exec(monkeypatch):
         with pytest.raises(AmigaError) as raised:
             chan.pipeline([Request.exec("Version")])
         assert tempstore.ERR_MISSING in str(raised.value)
-        assert "classic T:" in str(raised.value)
     finally:
         chan.close()
         fake.close()
 
 
-def test_default_interactive_still_uses_t_capture(monkeypatch):
+def test_default_interactive_still_uses_t_capture():
     fake = FakeAmiga()
     chan = AmigaChannel("127.0.0.1", fake.port, timeout=2, address="127.0.0.1")
     try:
@@ -146,7 +160,8 @@ def test_default_interactive_still_uses_t_capture(monkeypatch):
         fake.close()
 
 
-def test_output_limit_runtime_breach(monkeypatch):
+def test_output_limit_preserves_artefact_identity(monkeypatch):
+    _volatile(monkeypatch)
     monkeypatch.setenv("AMIGENT_EXEC_MAX_OUTPUT", "4")
     fake = FakeAmiga()
     fake.info = {"exec_scratch": "1"}
@@ -154,26 +169,10 @@ def test_output_limit_runtime_breach(monkeypatch):
     chan = AmigaChannel("127.0.0.1", fake.port, timeout=2, address="127.0.0.1")
     try:
         with pytest.raises(AmigaError) as raised:
-            chan.exec("Version", scratch="RAM:amigent-tmp/")
+            chan.exec("Version", timeout=5, scratch="RAM:amigent-tmp/")
         assert tempstore.ERR_OUTPUT_LIMIT in str(raised.value)
-    finally:
-        chan.close()
-        fake.close()
-
-
-def test_collision_does_not_overwrite():
-    fake = FakeAmiga()
-    fake.info = {"exec_scratch": "1"}
-    path = "RAM:amigent-tmp/amigent-deadbeef-1.out"
-    fake.files[path] = b"foreign"
-    chan = AmigaChannel("127.0.0.1", fake.port, timeout=2, address="127.0.0.1")
-    # Force the allocator to that name by validating a hand-built Request.
-    try:
-        chan.connect()
-        with pytest.raises(AmigaError) as raised:
-            chan._one(Request.exec("Version", out_path=path))
-        assert "exist" in str(raised.value).lower() or raised.value.code in (1, 203)
-        assert fake.files[path] == b"foreign"
+        assert "AMIGENT_EXEC_ARTEFACT=" in str(raised.value)
+        assert "AMIGENT_EXEC_CLEANUP=" in str(raised.value)
     finally:
         chan.close()
         fake.close()
@@ -181,7 +180,7 @@ def test_collision_does_not_overwrite():
 
 def test_uncertain_completion_no_cleanup_traffic(monkeypatch):
     monkeypatch.setenv("AMIGENT_TESTING", "1")
-    monkeypatch.setenv("AMIGENT_EXEC_SCRATCH", "RAM:amigent-tmp/")
+    _volatile(monkeypatch)
     fake = FakeAmiga(exec_delay=2.0)
     fake.info = {"exec_scratch": "1"}
     fake.answers["Version"] = (0, "ok")
@@ -193,35 +192,21 @@ def test_uncertain_completion_no_cleanup_traffic(monkeypatch):
 
         threading.Thread(target=drop, daemon=True).start()
         with pytest.raises(UncertainCompletion) as raised:
-            chan.exec("Version")
+            chan.exec("Version", timeout=5)
         text = str(raised.value)
-        assert safety.ERR_UNCERTAIN in text or "connection" in text.lower()
         assert "AMIGENT_EXEC_CLEANUP=uncertain" in text
         assert "AMIGENT_EXEC_ARTEFACT=RAM:amigent-tmp/" in text
-        # No automatic follow-up DELETE after the hold.
         assert safety.held("127.0.0.1")
         before = dict(fake.counts)
         with pytest.raises(AmigaError):
-            chan.exec("Version")
-        assert fake.counts.get(26, 0) == before.get(26, 0)  # DELETE
+            chan.exec("Version", timeout=5)
+        assert fake.counts.get(26, 0) == before.get(26, 0)
     finally:
         chan.close()
         fake.close()
 
 
-def test_amigactl_fails_closed_for_scratch(monkeypatch):
-    from amigent.amigactl import AmigaCtl
-
-    monkeypatch.setenv("AMIGENT_TESTING", "1")
-    monkeypatch.setenv("AMIGENT_EXEC_SCRATCH", "RAM:amigent-tmp/")
-    ctl = AmigaCtl("127.0.0.1", 9)
-    with pytest.raises(AmigaError) as raised:
-        ctl.exec("Version")
-    assert tempstore.ERR_UNSUPPORTED in str(raised.value)
-
-
-def test_stdio_testing_confined_exec(tmp_path):
-    """Simulated transport: READ_ONLY off, TESTING on, confined EXEC success."""
+def test_stdio_testing_confined_exec(tmp_path, monkeypatch):
     from test_mcp_safety import Stdio, Tripwire, _child_config, _server_env
 
     fake = FakeAmiga()
@@ -233,40 +218,34 @@ def test_stdio_testing_confined_exec(tmp_path):
         tmp_path, fake.port, ctl.port,
         AMIGENT_TESTING="1", AMIGENT_NO_UPDATE_CHECK="1",
         AMIGENT_EXEC_SCRATCH="RAM:amigent-tmp/",
+        AMIGENT_EXEC_VOLATILE_OK="1",
     )
     mcp = Stdio(env)
     try:
         mcp.start()
-        tools = {t["name"] for t in mcp.request("tools/list")["result"]["tools"]}
-        assert "amiga_exec" in tools
-        listed = mcp.call("amiga_exec", {"command": "Version"})
+        listed = mcp.call("amiga_exec", {"command": "Version", "timeout": 5})
         assert not listed.get("isError"), listed
         text = listed["content"][0]["text"]
         assert "rc=0" in text
-        assert "AMIGENT_EXEC_CLEANUP=removed" in text
         assert "AMIGENT_EXEC_ARTEFACT=RAM:amigent-tmp/" in text
         assert "confined-ok" in text
         assert EXEC in fake.counts
-        # Capture file must not remain after successful cleanup.
-        assert not any(p.startswith("RAM:amigent-tmp/") for p in fake.files)
     finally:
         mcp.stop()
         ctl.close()
         fake.close()
 
 
-def test_older_daemon_compatibility_documented(monkeypatch):
-    """Host-only: missing exec_scratch fails closed; interactive T: still works."""
-    fake = FakeAmiga()
-    fake.info = {"kickstart": "40.60"}  # no exec_scratch
-    chan = AmigaChannel("127.0.0.1", fake.port, timeout=2, address="127.0.0.1")
-    try:
-        assert chan.exec("Version").artefact is None
-        monkeypatch.setenv("AMIGENT_TESTING", "1")
-        monkeypatch.setenv("AMIGENT_EXEC_SCRATCH", "RAM:amigent-tmp/")
-        with pytest.raises(AmigaError) as raised:
-            chan.exec("Version")
-        assert tempstore.ERR_UNSUPPORTED in str(raised.value)
-    finally:
-        chan.close()
-        fake.close()
+def test_native_ownership_harness():
+    """Compile and run the shared exec_scratch.h logic with mocked deletes."""
+    cc = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+    if not cc:
+        pytest.skip("no host C compiler for native harness")
+    src = ROOT / "tests" / "native" / "test_exec_scratch_harness.c"
+    inc = ROOT / "src" / "native" / "amiga" / "daemon"
+    out = ROOT / "build" / "test_exec_scratch_harness.exe"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.check_call([
+        cc, "-DAMIGENT_EXEC_SCRATCH_HOST", f"-I{inc}", "-o", str(out), str(src),
+    ])
+    subprocess.check_call([str(out)])

@@ -1,17 +1,22 @@
 """Controlled temporary storage for AmiGent-managed EXEC artefacts (Area C).
 
 Confines AmiGent's own EXEC output-capture files to caller-authorised RAM:
-locations. Writes performed by the executed application itself are outside
-this module — those remain subject to ATestFramework admission rules.
+locations under an exclusive per-run namespace. Writes performed by the
+executed application itself remain outside this module.
 
-Live assignment resolution (including whether RAM: has been redirected) is
-deferred; confinement is enforced on the literal path text the host sends.
+C-REQ-3 residual (admission blocker for unbounded EXEC): SystemTags capture
+still grows on the Amiga until the command finishes; the daemon can refuse to
+*send* oversized replies and the host admits finite timeouts/max sizes, but
+growth during the run is not stream-bounded. ATestFramework must not admit
+EXEC as fully C-REQ-3-satisfied until a stream-bounded capture exists.
 """
 
 from __future__ import annotations
 
+import math
 import os
 import re
+import struct
 import threading
 from dataclasses import dataclass
 
@@ -25,44 +30,56 @@ ERR_OUTPUT_LIMIT = "AMIGENT_EXEC_ERR=output_limit"
 ERR_TIMEOUT_LIMIT = "AMIGENT_EXEC_ERR=timeout_limit"
 ERR_COLLISION = "AMIGENT_EXEC_ERR=collision"
 ERR_MISSING = "AMIGENT_EXEC_ERR=scratch_required"
+ERR_VOLATILE = "AMIGENT_EXEC_ERR=volatile_unconfirmed"
+ERR_CREQ3 = "AMIGENT_EXEC_ERR=creq3_unbounded_during_run"
 
 CLEANUP_REMOVED = "removed"
 CLEANUP_RETAINED = "retained"
 CLEANUP_UNCERTAIN = "uncertain"
 
+# Wire cleanup byte (confined EXEC reply).
+WIRE_CLEANUP_UNCERTAIN = 0
+WIRE_CLEANUP_REMOVED = 1
+WIRE_CLEANUP_RETAINED = 2
+
 ENV_SCRATCH = "AMIGENT_EXEC_SCRATCH"
 ENV_MAX_OUTPUT = "AMIGENT_EXEC_MAX_OUTPUT"
 ENV_MAX_TIMEOUT = "AMIGENT_EXEC_MAX_TIMEOUT"
+# Operator attestation: scratch root is on genuine volatile RAM: (not a
+# redirected Assign). Native ram-handler check still applies on the Amiga.
+ENV_VOLATILE_OK = "AMIGENT_EXEC_VOLATILE_OK"
 
-# Wire path fits in the daemon's out[] buffer (see amigentd.c).
 MAX_ARTEFACT_PATH = 95
+DEFAULT_MAX_OUTPUT = 256 * 1024
+DEFAULT_MAX_TIMEOUT = 120.0
+WIRE_TIMEOUT_MAX = 0xFFFF
 
-DEFAULT_MAX_OUTPUT = 256 * 1024  # bytes of captured output (Latin-1)
-DEFAULT_MAX_TIMEOUT = 120.0  # seconds; admission clamp for testing-compatible EXEC
-
-# Owned AmiGent capture files under an authorised root.
-_OWNED = re.compile(r"^amigent-[0-9a-f]+-[0-9]+\.out$", re.I)
+# Exclusive namespace leaf: RAM:<root>/amigent-<token>-<n>/out
+_NS = re.compile(r"^amigent-[0-9a-f]+-[0-9]+$", re.I)
 
 _lock = threading.Lock()
 _seq = 0
 _token = f"{os.getpid():x}"
 
+CREQ3_NOTE = (
+    "C-REQ-3 residual: capture may grow on the Amiga for the whole command "
+    "duration (SystemTags file); only post-completion size and host allocation "
+    "are bounded. ATestFramework must not treat confined EXEC as fully "
+    "resource-bounded until stream capture exists."
+)
+
 
 @dataclass(frozen=True)
 class ExecBounds:
-    """Admission bounds. Runtime enforcement of Amiga-side growth is limited
-    by the existing protocol (output is collected then sent in one reply)."""
-
     max_output: int
     max_timeout: float
 
 
 @dataclass(frozen=True)
 class ScratchPlan:
-    """Host-side plan for one confined EXEC."""
-
     root: str
-    artefact: str
+    artefact: str  # .../amigent-<id>/out
+    namespace: str  # .../amigent-<id>
     bounds: ExecBounds
 
 
@@ -87,8 +104,8 @@ def _env_float(name: str, default: float) -> float:
         value = float(raw)
     except ValueError as e:
         raise AmigaError(f"{ERR_UNAUTHORISED} invalid {name}={raw!r}") from e
-    if value <= 0:
-        raise AmigaError(f"{ERR_UNAUTHORISED} {name} must be positive")
+    if not math.isfinite(value) or value <= 0:
+        raise AmigaError(f"{ERR_UNAUTHORISED} {name} must be a finite positive number")
     return value
 
 
@@ -96,6 +113,12 @@ def bounds() -> ExecBounds:
     return ExecBounds(
         max_output=_env_int(ENV_MAX_OUTPUT, DEFAULT_MAX_OUTPUT),
         max_timeout=_env_float(ENV_MAX_TIMEOUT, DEFAULT_MAX_TIMEOUT),
+    )
+
+
+def volatile_confirmed() -> bool:
+    return os.environ.get(ENV_VOLATILE_OK, "").strip().lower() not in (
+        "", "0", "false", "no", "off",
     )
 
 
@@ -117,7 +140,6 @@ def normalize_root(path: str) -> str:
         raise AmigaError(
             f"{ERR_UNAUTHORISED} scratch root must be under RAM: (got {path!r})"
         )
-    # Preserve the caller's RAM: spelling only for the volume; rest as given.
     body = text[4:]
     if body.startswith("/"):
         raise AmigaError(f"{ERR_UNAUTHORISED} scratch root must not use RAM:/")
@@ -129,17 +151,16 @@ def normalize_root(path: str) -> str:
         raise AmigaError(f"{ERR_UNAUTHORISED} scratch root must not contain ..")
     if "//" in body:
         raise AmigaError(f"{ERR_UNAUTHORISED} scratch root must not contain empty path parts")
-    # Force the volume prefix to RAM: so the daemon's case check matches policy.
     root = "RAM:" + body
     if not root.endswith((":", "/")):
         root += "/"
-    if len(root) >= MAX_ARTEFACT_PATH:
+    if len(root) >= MAX_ARTEFACT_PATH - 20:
         raise AmigaError(f"{ERR_UNAUTHORISED} scratch root is too long for the wire")
     return root
 
 
 def validate_artefact(path: str, root: str | None = None) -> str:
-    """Validate a full owned artefact path under an authorised root."""
+    """Validate RAM:<root>/amigent-<id>/out under an authorised root."""
     if path is None or not str(path).strip():
         raise AmigaError(f"{ERR_UNAUTHORISED} artefact path is empty")
     text = path.strip().replace("\\", "/")
@@ -148,43 +169,40 @@ def validate_artefact(path: str, root: str | None = None) -> str:
     body = text[4:]
     if ":" in body or ".." in body.split("/") or "//" in body or "\0" in text:
         raise AmigaError(f"{ERR_UNAUTHORISED} artefact path is not confined")
-    name = body.rsplit("/", 1)[-1]
-    if not _OWNED.match(name):
+    if not text.endswith("/out"):
+        raise AmigaError(f"{ERR_UNAUTHORISED} artefact must end with /out")
+    parent = text[: -len("/out")]
+    name = parent.rsplit("/", 1)[-1]
+    if not _NS.match(name):
         raise AmigaError(
-            f"{ERR_UNAUTHORISED} artefact name must match amigent-<token>-<n>.out"
+            f"{ERR_UNAUTHORISED} artefact namespace must match amigent-<token>-<n>"
         )
     normalised = "RAM:" + body
     if len(normalised) > MAX_ARTEFACT_PATH:
         raise AmigaError(f"{ERR_UNAUTHORISED} artefact path is too long for the wire")
     if root is not None:
         expected = normalize_root(root)
-        if not normalised.lower().startswith(expected.lower()):
+        if not parent.lower().startswith(expected.lower().rstrip("/")):
             raise AmigaError(
                 f"{ERR_UNAUTHORISED} artefact {normalised!r} is outside root {expected!r}"
             )
     return normalised
 
 
-def allocate_artefact(root: str) -> str:
-    """Allocate a new owned artefact path under root (does not contact the Amiga)."""
+def allocate_artefact(root: str) -> tuple[str, str]:
+    """Allocate exclusive namespace + capture path (does not contact the Amiga)."""
     base = normalize_root(root)
     with _lock:
         global _seq
         _seq += 1
         seq = _seq
-    path = join_path(base, f"amigent-{_token}-{seq}.out")
-    return validate_artefact(path, base)
+    namespace = join_path(base, f"amigent-{_token}-{seq}")
+    artefact = join_path(namespace, "out")
+    return validate_artefact(artefact, base), namespace
 
 
 def plan(scratch: str | None = None, *, require: bool = False) -> ScratchPlan | None:
-    """Build a scratch plan.
-
-    require=True (testing-compatible EXEC): a root must come from *scratch* or
-    AMIGENT_EXEC_SCRATCH; missing/unauthorised roots fail closed.
-
-    require=False: empty scratch means classic interactive T: capture (None).
-    An explicit scratch still fails closed if unauthorised.
-    """
+    """Build a scratch plan. require=True fails closed without root + volatile OK."""
     chosen = (scratch or "").strip() or os.environ.get(ENV_SCRATCH, "").strip()
     if not chosen:
         if require:
@@ -193,40 +211,86 @@ def plan(scratch: str | None = None, *, require: bool = False) -> ScratchPlan | 
                 f"RAM: scratch root via scratch= or {ENV_SCRATCH}"
             )
         return None
+    # Any confined capture (testing or explicit scratch=) needs the operator
+    # attestation; native ram-handler check still runs on the Amiga.
+    if not volatile_confirmed():
+        raise AmigaError(
+            f"{ERR_VOLATILE} set {ENV_VOLATILE_OK}=1 after confirming the scratch "
+            "root is on the genuine RAM: ram-handler volume (do not redirect RAM:)"
+        )
     root = normalize_root(chosen)
-    return ScratchPlan(root=root, artefact=allocate_artefact(root), bounds=bounds())
+    artefact, namespace = allocate_artefact(root)
+    return ScratchPlan(root=root, artefact=artefact, namespace=namespace, bounds=bounds())
+
+
+def admit_confined_timeout(timeout: float | None, limit: float) -> int:
+    """Finite whole-second timeout in 1..min(limit, 65535). Never unlimited."""
+    if timeout is None:
+        raise AmigaError(
+            f"{ERR_TIMEOUT_LIMIT} confined EXEC requires a finite timeout "
+            "(None/unlimited refused)"
+        )
+    try:
+        value = float(timeout)
+    except (TypeError, ValueError) as e:
+        raise AmigaError(f"{ERR_TIMEOUT_LIMIT} timeout is not a number") from e
+    if not math.isfinite(value):
+        raise AmigaError(f"{ERR_TIMEOUT_LIMIT} timeout must be finite")
+    if value <= 0:
+        raise AmigaError(f"{ERR_TIMEOUT_LIMIT} timeout must be >= 1 second")
+    if value != math.floor(value):
+        raise AmigaError(
+            f"{ERR_TIMEOUT_LIMIT} timeout must be a whole number of seconds "
+            f"(got {value!r}; fractional values are refused)"
+        )
+    seconds = int(value)
+    cap = min(int(limit), WIRE_TIMEOUT_MAX)
+    if seconds > cap:
+        raise AmigaError(
+            f"{ERR_TIMEOUT_LIMIT} timeout {seconds}s exceeds admission limit {cap}s"
+        )
+    return seconds
 
 
 def admit_timeout(timeout: float | None, limit: float) -> float | None:
-    """Admission check for duration. None means no wire timeout (interactive)."""
+    """Interactive (non-confined) timeout admission; None stays unlimited."""
     if timeout is None:
         return None
-    value = float(timeout)
-    if value < 0:
-        raise AmigaError(f"{ERR_TIMEOUT_LIMIT} timeout must not be negative")
-    if value > limit:
-        raise AmigaError(
-            f"{ERR_TIMEOUT_LIMIT} timeout {value:g}s exceeds admission limit {limit:g}s"
-        )
-    return value
+    return float(admit_confined_timeout(timeout, limit))
 
 
-def enforce_output(output: str, limit: int) -> None:
-    """Runtime check on captured output size (bytes as sent on the wire)."""
+def enforce_output(output: str, limit: int, *, artefact: str) -> None:
+    """Post-receive size check; preserves artefact identity in the error."""
     size = len(output.encode("iso-8859-1", errors="replace"))
     if size > limit:
         raise AmigaError(
-            f"{ERR_OUTPUT_LIMIT} captured output {size} bytes exceeds limit {limit}"
+            annotate(
+                f"{ERR_OUTPUT_LIMIT} captured output {size} bytes exceeds limit {limit}",
+                artefact=artefact,
+                cleanup=CLEANUP_UNCERTAIN,
+            )
         )
 
 
 def ownership_pattern(root: str) -> str:
-    """Documented inventory pattern for operator-authorised recovery."""
-    return join_path(normalize_root(root), "amigent-*-*.out")
+    return join_path(normalize_root(root), "amigent-*-*/out")
 
 
 def annotate(message: str, *, artefact: str, cleanup: str) -> str:
     return (
         f"{message} AMIGENT_EXEC_ARTEFACT={artefact} "
-        f"AMIGENT_EXEC_CLEANUP={cleanup}"
+        f"AMIGENT_EXEC_CLEANUP={cleanup} "
+        f"AMIGENT_EXEC_CREQ3=growth_during_run"
     )
+
+
+def cleanup_from_wire(code: int) -> str:
+    if code == WIRE_CLEANUP_REMOVED:
+        return CLEANUP_REMOVED
+    if code == WIRE_CLEANUP_RETAINED:
+        return CLEANUP_RETAINED
+    return CLEANUP_UNCERTAIN
+
+
+def max_bytes_payload(max_output: int) -> bytes:
+    return struct.pack(">I", max(1, int(max_output)))

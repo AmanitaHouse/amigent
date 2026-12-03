@@ -729,7 +729,8 @@ def test_stdio_mcp_testing_failure_markers(tmp_path):
     ctl = Tripwire()
     _child_config(tmp_path, None)
     scratch_env = dict(AMIGENT_TESTING="1", AMIGENT_NO_UPDATE_CHECK="1",
-                       AMIGENT_EXEC_SCRATCH="RAM:amigent-tmp/")
+                       AMIGENT_EXEC_SCRATCH="RAM:amigent-tmp/",
+                       AMIGENT_EXEC_VOLATILE_OK="1")
     mcp = Stdio(_server_env(tmp_path, fake.port, ctl.port, **scratch_env))
     try:
         mcp.start()

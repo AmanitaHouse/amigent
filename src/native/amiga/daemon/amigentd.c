@@ -4682,6 +4682,8 @@ static BOOL c_volumes(struct link *l)
     return c_text(l, &t);
 }
 
+#include "exec_scratch.h"
+
 /* EXEC: a runner process calls SystemTags, so the channel can watch the clock
  * and break the command. Whoever finishes last frees the run. */
 struct run {
@@ -4691,15 +4693,50 @@ struct run {
     LONG rc, err;
     BPTR dir;
     char *line;
-    char name[32], out[96];  /* T:amigentd-exec-N or a host-chosen RAM:... path */
+    char name[32];
+    struct amigent_scratch scratch;  /* out[] holds classic or confined path */
+    BOOL confined;                   /* arg=1: reply carries a cleanup byte */
+    UBYTE cleanup;                   /* AMIGENT_SCRATCH_CLEANUP_* */
 };
 
-/* EXEC arg=1 only accepts a capture path under the RAM: volume name. Live
- * Assign redirection of RAM: is not resolved here. */
-static BOOL ram_volume_path(const char *p)
+/* True when the DOS device named RAM uses a ram-handler (volatile). */
+static BOOL ram_device_is_volatile(void)
 {
-    return p && (p[0] == 'R' || p[0] == 'r') && (p[1] == 'A' || p[1] == 'a') &&
-           (p[2] == 'M' || p[2] == 'm') && p[3] == ':' && p[4] != 0;
+    struct DosList *dl;
+    BOOL ok = FALSE;
+    UBYTE *handler;
+    char buf[80];
+    int n, i;
+
+    dl = LockDosList(LDF_DEVICES | LDF_READ);
+    while ((dl = NextDosEntry(dl, LDF_DEVICES))) {
+        UBYTE *name = BADDR(dl->dol_Name);
+        if (!name || name[0] != 3)
+            continue;
+        if (!((name[1] == 'R' || name[1] == 'r') && (name[2] == 'A' || name[2] == 'a') &&
+              (name[3] == 'M' || name[3] == 'm')))
+            continue;
+        handler = BADDR(dl->dol_misc.dol_handler.dol_Handler);
+        if (!handler || handler[0] == 0 || handler[0] >= sizeof(buf))
+            break;
+        n = handler[0];
+        for (i = 0; i < n; i++) {
+            char c = (char)handler[i + 1];
+            buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+        }
+        buf[n] = 0;
+        if (strstr(buf, "ram-handler") || strstr(buf, "ramhandler") ||
+            (strstr(buf, "ram") && strstr(buf, "handler")))
+            ok = TRUE;
+        break;
+    }
+    UnLockDosList(LDF_DEVICES | LDF_READ);
+    return ok;
+}
+
+static int amiga_delete_path(const char *path)
+{
+    return path && path[0] && DeleteFile((STRPTR)path) ? 1 : 0;
 }
 
 /* Where commands are looked for when no Shell gave us a path, as the
@@ -4758,7 +4795,10 @@ static void AMIGENT_SAVEDS runner_main(void)
     if (r->dir)
         old = CurrentDir(r->dir);  /* the shell starts in a copy of it */
     in = Open("NIL:", MODE_OLDFILE);
-    out = Open(r->out, MODE_NEWFILE);
+    /* Confined: file already created exclusively. Classic: MODE_NEWFILE creates. */
+    out = Open(r->scratch.out, r->confined ? MODE_READWRITE : MODE_NEWFILE);
+    if (out && !r->confined)
+        r->scratch.owned_out = TRUE;  /* classic capture: we created/replaced this name */
     r->rc = -1;
     if (in && out) {
         r->rc = SystemTags(r->line, SYS_Input, in, SYS_Output, out,
@@ -4779,8 +4819,8 @@ static void AMIGENT_SAVEDS runner_main(void)
     if (!orphan)
         Signal(r->chan, 1UL << r->sig);
     Permit();
-    if (orphan) {  /* the channel has given up on it */
-        DeleteFile(r->out);
+    if (orphan) {  /* the channel has given up on it — delete only what we own */
+        amigent_scratch_dispose(&r->scratch, amiga_delete_path, amiga_delete_path);
         if (r->dir)
             UnLock(r->dir);
         FreeVec(r);
@@ -4790,78 +4830,153 @@ static void AMIGENT_SAVEDS runner_main(void)
     Signal(server, 1UL << chan_gone);
 }
 
-static void free_run(struct run *r)
+/* Drop ownership without deleting foreign objects, then free the run. */
+static void abandon_run(struct run *r)
 {
-    DeleteFile(r->out);
+    if (!r)
+        return;
+    amigent_scratch_abandon(&r->scratch);
     if (r->dir)
         UnLock(r->dir);
     FreeVec(r);
 }
 
-/* status, i32 return code, u32 length, output */
+/* Delete only owned artefacts, then free the run. */
+static void free_run(struct run *r)
+{
+    if (!r)
+        return;
+    r->cleanup = (UBYTE)amigent_scratch_dispose(&r->scratch, amiga_delete_path,
+                                                 amiga_delete_path);
+    if (r->dir)
+        UnLock(r->dir);
+    FreeVec(r);
+}
+
+/* status, i32 return code, [u8 cleanup when confined], u32 length, output */
 static BOOL send_output(struct link *l, struct run *r)
 {
-    UBYTE head[9], *buf = AllocVec(CHUNK, MEMF_ANY);
-    BPTR fh = Open(r->out, MODE_OLDFILE);
-    LONG n, err = 0;
-    ULONG size;
+    UBYTE head[10], *chunk = AllocVec(CHUNK, MEMF_ANY), *body = NULL;
+    BPTR fh = Open(r->scratch.out, MODE_OLDFILE);
+    LONG n, err = 0, got;
+    ULONG size = 0, left;
     BOOL alive;
 
     if (r->rc == -1 && r->err)
         err = r->err;
     else if (!fh)
         err = IoErr();
-    else if (!buf)
+    else if (!chunk)
         err = ERROR_NO_FREE_STORE;
-    if (err)
-        alive = c_fault(l, err);
     else {
         Seek(fh, 0, OFFSET_END);
         size = Seek(fh, 0, OFFSET_BEGINNING);
+        if (r->confined && r->scratch.max_bytes && size > r->scratch.max_bytes) {
+            Close(fh);
+            FreeVec(chunk);
+            free_run(r);
+            return c_fail(l, 1, "output limit");
+        }
+    }
+    if (err) {
+        if (fh)
+            Close(fh);
+        FreeVec(chunk);
+        free_run(r);
+        return c_fault(l, err);
+    }
+
+    if (r->confined) {
+        /* Buffer the whole reply, dispose (DeleteFile result → cleanup byte), then send. */
+        if (size && !(body = AllocVec(size, MEMF_ANY))) {
+            Close(fh);
+            FreeVec(chunk);
+            free_run(r);
+            return c_fault(l, ERROR_NO_FREE_STORE);
+        }
+        got = size ? Read(fh, body, size) : 0;
+        Close(fh);
+        fh = 0;
+        if ((ULONG)got != size) {
+            FreeVec(body);
+            FreeVec(chunk);
+            free_run(r);
+            return c_fault(l, IoErr() ? IoErr() : ERROR_OBJECT_NOT_FOUND);
+        }
+        r->cleanup = (UBYTE)amigent_scratch_dispose(&r->scratch, amiga_delete_path,
+                                                     amiga_delete_path);
         head[0] = 0;
         be32(head + 1, r->rc);
-        be32(head + 5, size);
-        alive = l_send(l, head, 9, IO_SECONDS);
-        if (alive && l->zp)
-            alive = z_send_file(l, fh, size, buf), size = 0;
-        while (alive && size > 0) {
-            n = Read(fh, buf, size > CHUNK ? CHUNK : size);
-            alive = n > 0 && l_send(l, buf, n, IO_SECONDS);
-            size -= n;
+        head[5] = r->cleanup;
+        be32(head + 6, size);
+        alive = l_send(l, head, 10, IO_SECONDS);
+        left = size;
+        while (alive && left > 0) {
+            ULONG step = left > CHUNK ? CHUNK : left;
+            alive = l_send(l, body + (size - left), step, IO_SECONDS);
+            left -= step;
         }
+        FreeVec(body);
+        FreeVec(chunk);
+        if (r->dir)
+            UnLock(r->dir);
+        FreeVec(r);
+        return alive;
+    }
+
+    /* Classic interactive path: stream, then owned delete (historical T: behaviour). */
+    head[0] = 0;
+    be32(head + 1, r->rc);
+    be32(head + 5, size);
+    alive = l_send(l, head, 9, IO_SECONDS);
+    if (alive && l->zp)
+        alive = z_send_file(l, fh, size, chunk), size = 0;
+    while (alive && size > 0) {
+        n = Read(fh, chunk, size > CHUNK ? CHUNK : size);
+        alive = n > 0 && l_send(l, chunk, n, IO_SECONDS);
+        size -= n;
     }
     if (fh)
         Close(fh);
-    FreeVec(buf);
+    FreeVec(chunk);
+    free_run(r);
     return alive;
 }
 
-static BOOL c_exec(struct link *l, UBYTE arg, UWORD len, UWORD dir_len, UWORD secs, UWORD scratch_len)
+static BOOL c_exec(struct link *l, UBYTE arg, UWORD len, UWORD dir_len, UWORD secs,
+                   UWORD scratch_len)
 {
     struct Library *SocketBase = l->base;
-    struct run *r = AllocVec(sizeof(*r) + len + dir_len + scratch_len + 3, MEMF_CLEAR);
+    /* +4: optional max_bytes after the scratch path when arg=1 */
+    struct run *r = AllocVec(sizeof(*r) + len + dir_len + scratch_len + 4 + 3, MEMF_CLEAR);
     struct Process *proc;
     struct Task *shell;
-    char *dir, *scratch;
-    ULONG start = now_ms(), n;
+    char *dir, *scratch_path, leaf[8], parent[AMIGENT_SCRATCH_PATH_MAX + 1];
+    UBYTE max_raw[4];
+    ULONG start = now_ms(), n, max_bytes = 0;
     LONG left;
     BOOL quitting = FALSE, alive;
-    BPTR clash;
+    BPTR clash, created;
+    BPTR fh;
 
     if (!r)
-        return l_skip(l, len + dir_len + scratch_len, IO_SECONDS) &&
+        return l_skip(l, len + dir_len + scratch_len + ((arg & 1) ? 4 : 0), IO_SECONDS) &&
                c_fault(l, ERROR_NO_FREE_STORE);
     r->line = (char *)(r + 1);
     dir = r->line + len + 1;
-    scratch = dir + dir_len + 1;
+    scratch_path = dir + dir_len + 1;
     if (!l_recv(l, r->line, len, IO_SECONDS) || !l_recv(l, dir, dir_len, IO_SECONDS) ||
-        (scratch_len && !l_recv(l, scratch, scratch_len, IO_SECONDS))) {
+        (scratch_len && !l_recv(l, scratch_path, scratch_len, IO_SECONDS)) ||
+        ((arg & 1) && !l_recv(l, max_raw, 4, IO_SECONDS))) {
         FreeVec(r);
         return FALSE;
     }
     r->line[len] = 0;
     dir[dir_len] = 0;
-    scratch[scratch_len] = 0;
+    scratch_path[scratch_len] = 0;
+    if (arg & 1)
+        max_bytes = ((ULONG)max_raw[0] << 24) | ((ULONG)max_raw[1] << 16) |
+                    ((ULONG)max_raw[2] << 8) | (ULONG)max_raw[3];
     mon_say('C', "exec", r->line);
     if (dir_len && !(r->dir = Lock(dir, SHARED_LOCK))) {
         left = IoErr();
@@ -4872,25 +4987,63 @@ static BOOL c_exec(struct link *l, UBYTE arg, UWORD len, UWORD dir_len, UWORD se
     n = next_run();
     strcpy(r->name, "amigentd exec ");
     dec(r->name + strlen(r->name), n);
+    r->cleanup = AMIGENT_SCRATCH_CLEANUP_UNCERTAIN;
+
     if (arg & 1) {
-        /* Host-chosen capture file under RAM:; refuse anything else. */
-        if (scratch_len < 5 || scratch_len >= sizeof(r->out) || !ram_volume_path(scratch)) {
-            free_run(r);
-            return c_fail(l, 1, "exec scratch needs RAM: path");
+        r->confined = TRUE;
+        r->scratch.max_bytes = max_bytes;
+        if (!secs) {
+            abandon_run(r);
+            return c_fail(l, 1, "exec scratch needs timeout");
         }
-        strcpy(r->out, scratch);
-        if ((clash = Lock(r->out, SHARED_LOCK))) {
+        if (!amigent_scratch_path_ok(scratch_path, parent, sizeof(parent), leaf, sizeof(leaf))) {
+            abandon_run(r);
+            return c_fail(l, 1, "exec scratch path refused");
+        }
+        if (!ram_device_is_volatile()) {
+            abandon_run(r);
+            return c_fail(l, 1, "exec scratch needs ram-handler");
+        }
+        /* Exclusive namespace: CreateDir must succeed; never delete on collision. */
+        if ((clash = Lock(parent, SHARED_LOCK))) {
             UnLock(clash);
-            free_run(r);
+            abandon_run(r);
             return c_fault(l, ERROR_OBJECT_EXISTS);
         }
+        if ((clash = Lock(scratch_path, SHARED_LOCK))) {
+            UnLock(clash);
+            abandon_run(r);
+            return c_fault(l, ERROR_OBJECT_EXISTS);
+        }
+        created = CreateDir(parent);
+        if (!created) {
+            left = IoErr();
+            abandon_run(r);
+            return c_fault(l, left ? left : ERROR_OBJECT_EXISTS);
+        }
+        UnLock(created);
+        r->scratch.owned_dir = TRUE;
+        strncpy(r->scratch.dir, parent, AMIGENT_SCRATCH_PATH_MAX);
+        r->scratch.dir[AMIGENT_SCRATCH_PATH_MAX] = 0;
+        strncpy(r->scratch.out, scratch_path, AMIGENT_SCRATCH_PATH_MAX);
+        r->scratch.out[AMIGENT_SCRATCH_PATH_MAX] = 0;
+        fh = Open(r->scratch.out, MODE_NEWFILE);
+        if (!fh) {
+            left = IoErr();
+            free_run(r);  /* deletes the directory we just created */
+            return c_fault(l, left ? left : ERROR_NO_FREE_STORE);
+        }
+        Close(fh);
+        r->scratch.owned_out = TRUE;
     } else {
         if (scratch_len) {
-            free_run(r);
+            abandon_run(r);
             return c_fail(l, 1, "exec scratch needs arg=1");
         }
-        strcpy(r->out, "T:amigentd-exec-");
-        dec(r->out + strlen(r->out), n);
+        r->confined = FALSE;
+        strcpy(r->scratch.out, "T:amigentd-exec-");
+        dec(r->scratch.out + strlen(r->scratch.out), n);
+        /* owned_out set in runner after MODE_NEWFILE succeeds */
     }
     if ((r->sig = AllocSignal(-1)) < 0) {
         free_run(r);
@@ -4933,8 +5086,8 @@ static BOOL c_exec(struct link *l, UBYTE arg, UWORD len, UWORD dir_len, UWORD se
     FreeSignal(r->sig);
     if (r->orphan)
         return quitting ? FALSE : c_fail(l, 2, "timeout");
+    /* send_output frees r (after owned delete / cleanup byte). */
     alive = send_output(l, r);
-    free_run(r);
     return alive;
 }
 

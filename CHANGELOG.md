@@ -6,17 +6,16 @@ Versions follow [semver](https://semver.org). The number lives in
 ## unreleased
 
 - Controlled temporary storage for AmiGent-managed EXEC capture (Area C): under
-  `AMIGENT_TESTING`, EXEC refuses the classic `T:amigentd-exec-*` path and
-  requires an authorised `RAM:` root via `amiga_exec(scratch=...)` or
-  `AMIGENT_EXEC_SCRATCH`. Daemons advertise `exec_scratch=1` in SYSINFO; older
-  daemons and `amigactld` fail closed (no silent T: fallback). Owned artefact
-  names are `RAM:…/amigent-<token>-<n>.out`; success reports
-  `AMIGENT_EXEC_CLEANUP=removed`, timeouts/communications loss report
-  `CLEANUP=uncertain` with the artefact path and without automatic cleanup
-  traffic. Admission bounds: `AMIGENT_EXEC_MAX_TIMEOUT` (default 120s) and
-  `AMIGENT_EXEC_MAX_OUTPUT` (default 256 KiB). Default interactive EXEC is
-  unchanged. Application-written files remain outside this confinement; live
-  `Assign` of `RAM:` is not resolved in this increment.
+  `AMIGENT_TESTING`, EXEC refuses classic `T:amigentd-exec-*` and requires an
+  authorised `RAM:` root (`scratch=` / `AMIGENT_EXEC_SCRATCH`) plus
+  `AMIGENT_EXEC_VOLATILE_OK=1`. Daemons advertise `exec_scratch=1`, check the
+  RAM device is a ram-handler, and create an exclusive `…/amigent-<id>/out`
+  namespace; collisions abandon without deleting foreign objects. Cleanup comes
+  from the daemon DeleteFile result (cleanup byte on confined replies). Confined
+  EXEC needs a finite whole-second timeout; max bytes travel on the wire.
+  **C-REQ-3 residual:** capture may grow during the run
+  (`AMIGENT_EXEC_CREQ3=growth_during_run`) — not fully admission-safe yet.
+  Interactive T: EXEC unchanged. `arg=1` negotiation is enforced at `_put`.
 - `amiga_baseline`: restricted SYSINFO/VOLUMES telemetry (target roster vs OS vs
   daemon identity, free RAM in bytes, mounted volumes) without EXEC, agent
   scans or update checks. Available under `AMIGENT_READ_ONLY` and

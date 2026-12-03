@@ -55,6 +55,7 @@ _NOT_COMMS = (
     "read_only",
     "command refused",
     "could not write",
+    "amigent_exec_err=",
 )
 
 

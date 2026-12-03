@@ -62,6 +62,7 @@ class FakeAmiga:
         self.info: dict[str, str] = {}  # more SYSINFO lines, such as attn_flags
         self.answers: dict[str, tuple[int, str]] = {}  # EXEC: command -> (rc, output)
         self.last_exec_out: str | None = None  # confined RAM: capture path when arg=1
+        self._owned_exec: set[str] = set()
         self.loaded: list[str] = []  # LOADED lines, answered from protocol 6 on
         # EMU68 (48): None answers emu68=0; else the registers 0xea, 0xeb, 0x1e0 and more lines
         self.emu68: dict[int, int] | None = None
@@ -191,6 +192,23 @@ class FakeAmiga:
         raw = body.encode("iso-8859-1")
         return b"\0" + struct.pack(">I", len(raw)) + raw
 
+    def _exec_reply(self, arg: int, rc: int, out: bytes, out_path: str | None, ns: str | None):
+        """Classic: i32+u32+data. Confined: i32+cleanup+u32+data; delete only owned."""
+        cleanup = 1  # removed
+        if arg & 1:
+            with self.lock:
+                if out_path and out_path in self._owned_exec:
+                    self.files.pop(out_path, None)
+                else:
+                    cleanup = 0
+                if ns and ns in self._owned_exec:
+                    self.dirs.discard(ns)
+                else:
+                    cleanup = 0
+                self._owned_exec.clear()
+            return self.ok(struct.pack(">iBI", rc, cleanup, len(out)) + out)
+        return self.ok(struct.pack(">iI", rc, len(out)) + out)
+
     def _channel(self, rd, cmd, arg, x, y, w, h) -> bytes:
         if cmd == 19 and self.protocol >= 4:  # x is seconds here, no path follows
             self.set_pause(x)
@@ -201,37 +219,50 @@ class FakeAmiga:
         if cmd == 21:
             where = rd.read(y)
             scratch = rd.read(h) if (arg & 1) else b""
+            max_raw = rd.read(4) if (arg & 1) else b""
             if self.exec_delay:
                 time.sleep(self.exec_delay)
+            out_path = None
+            ns = None
             if arg & 1:
                 out_path = scratch.decode("iso-8859-1")
-                if not out_path.lower().startswith("ram:") or len(out_path) < 5:
-                    return self.fail("exec scratch needs RAM: path")
-                if out_path in self.files or out_path.rstrip("/") in self.dirs:
+                max_bytes = struct.unpack(">I", max_raw)[0] if len(max_raw) == 4 else 0
+                if w == 0:
+                    return self.fail("exec scratch needs timeout")
+                if not out_path.lower().startswith("ram:") or not out_path.endswith("/out"):
+                    return self.fail("exec scratch path refused")
+                ns = out_path[: -len("/out")]
+                # Collision: refuse without deleting foreign objects.
+                if out_path in self.files or ns in self.dirs or ns in self.files:
                     return self.fail("Objekt existiert bereits", 1)
-                # Simulate capture file lifecycle: create, then remove on success.
                 with self.lock:
+                    self.dirs.add(ns)
                     self.files[out_path] = b""
                     self.last_exec_out = out_path
+                    self._owned_exec = {out_path, ns}
             elif h:
                 return self.fail("exec scratch needs arg=1")
             else:
                 self.last_exec_out = None
+                self._owned_exec = set()
             copy = re.fullmatch(r'Copy "([^"]+)" TO "([^"]+)" QUIET', path)
             if copy and path not in self.answers:
                 src, dst = copy.groups()
                 if src not in self.files or not self._exists_dir(self.parent(dst)):
-                    return self.ok(struct.pack(">iI", 20, 0))
+                    body = struct.pack(">iI", 20, 0)
+                    return self.ok(body if not (arg & 1) else struct.pack(">iBI", 20, 1, 0))
                 with self.lock:
                     self.files[dst] = self.files[src]
-                if arg & 1 and out_path in self.files:
-                    self.files.pop(out_path, None)
-                return self.ok(struct.pack(">iI", 0, 0))
+                return self._exec_reply(arg, 0, b"", out_path, ns)
             rc, text = self.answers.get(path, (0, f"ran {path} in {where.decode() or '-'}"))
             out = text.encode("iso-8859-1")
-            if arg & 1 and out_path in self.files:
-                self.files.pop(out_path, None)
-            return self.ok(struct.pack(">iI", rc, len(out)) + out)
+            if arg & 1 and max_bytes and len(out) > max_bytes:
+                # Oversize: dispose owned artefacts only; do not send the body.
+                with self.lock:
+                    self.files.pop(out_path, None)
+                    self.dirs.discard(ns)
+                return self.fail("output limit")
+            return self._exec_reply(arg, rc, out, out_path, ns)
         if cmd == 22:
             if path not in self.files:
                 return self.fail("Objekt nicht gefunden", 1)

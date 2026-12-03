@@ -160,14 +160,20 @@ def note_line(name: str, kwargs: dict, defaults: dict | None = None) -> str:
 def _note(line: str) -> bool:
     """Best effort and only on a link that is up: the monitor must never cost a tool.
 
-    Read-only, amigent-monitor gets no line: NOTE is a command like any other."""
+    Read-only, amigent-monitor gets no line: NOTE is a command like any other.
+    A held Amiga under AMIGENT_TESTING is never contacted for a note, and a note
+    never opens a fresh connection."""
     if READ_ONLY:
+        return False
+    if safety.held(_session().host):
         return False
     backend = getattr(_session().ctl, "backend", None)
     if not getattr(_session().ctl, "connected", False) or not hasattr(backend, "note"):
         return False
     try:
         with _exclusive():
+            if safety.held(_session().host) or not getattr(_session().ctl, "connected", False):
+                return False
             backend.note(line)
         return True
     except Exception:  # noqa: BLE001 - a monitor line is never worth a failed tool
@@ -312,6 +318,11 @@ def _tool_noted(*args, **kwargs):
                 try:
                     session.refresh_address()
                     result = noted(*args, **kwargs)
+                except UncertainCompletion as e:
+                    if not label:
+                        raise
+                    # Keep the type so MCP clients can tell uncertain completion apart.
+                    raise UncertainCompletion(f"{label}: {e}") from e
                 except Exception as e:
                     if not label:
                         raise
@@ -351,15 +362,22 @@ def amiga_machines() -> str:
     entries = machines.load()
     def status(entry):
         conflicts = machines.conflicts(entry, entries)
+        held = safety.held(entry['id'])
         if conflicts:
+            online = False
+        elif held:
+            # AMIGENT_TESTING hold: no greeting or rediscovery contact.
             online = False
         elif safety.require_tls():  # the pinned TLS port or nothing; no pin reads as offline
             online = tls.greet(entry['id'], SCREEN_PORT, 2, connect_timeout=2)[:4] == b'AMGT'
         else:
             online = net.greet(entry['host'], SCREEN_PORT, 2, connect_timeout=2)[:4] == b'AMGT'
-        return {"id": entry['id'], "name": entry['name'], "address": entry['host'],
-                "default": bool(entry.get('default')), "online": online,
-                "conflicts": conflicts}
+        row = {"id": entry['id'], "name": entry['name'], "address": entry['host'],
+               "default": bool(entry.get('default')), "online": online,
+               "conflicts": conflicts}
+        if held:
+            row["held"] = True
+        return row
     with ThreadPoolExecutor(max_workers=min(16, max(1, len(entries)))) as pool:
         return json.dumps(list(pool.map(status, entries)), indent=1)
 
@@ -379,16 +397,17 @@ def _with_ctl(fn):
 
     Under AMIGENT_TESTING there is no reconnect and no repeat: the Amiga is held
     and the caller gets the original failure (uncertain when the request may
-    already have been sent).
+    already have been sent). The hold check runs inside the exclusive lock so a
+    concurrent failure cannot leave a request transmitting after the hold is set.
     """
     host = _session().host
-    safety.guard(host)
     with _exclusive():
+        safety.guard(host)
         if not _session().ctl.connected:
             try:
                 _session().ctl.connect()
             except AmigaError as e:
-                if safety.testing():
+                if safety.testing() and safety.is_comms_failure(e):
                     safety.fail_closed(host, e, stage="before transmission", sent=False)
                 raise
         try:
@@ -396,6 +415,8 @@ def _with_ctl(fn):
         except (OSError, EOFError, AmigaError) as e:
             if isinstance(e, AmigaError) and e.code is not None:
                 raise  # the daemon answered, this is a real command error
+            if isinstance(e, AmigaError) and not safety.is_comms_failure(e):
+                raise
             _session().ctl.close()
             if isinstance(e, TimeoutError):
                 # The command reached the Amiga and may still run: repeating it could run it twice.
@@ -403,7 +424,7 @@ def _with_ctl(fn):
                     safety.fail_closed(host, e, stage="waiting for reply", sent=True)
                 raise AmigaError("no answer in time; the command may still be running on the "
                                  "Amiga. Use amiga_job for long work") from e
-            if safety.testing():
+            if safety.testing() and safety.is_comms_failure(e):
                 safety.fail_closed(host, e, stage="during command", sent=True)
             try:
                 _session().ctl.connect()
@@ -417,9 +438,16 @@ def _with_ctl(fn):
 
 def _with_screen(fn):
     """Run fn against amigentd; the client reconnects by itself unless AMIGENT_TESTING."""
-    safety.guard(_session().host)
+    host = _session().host
     with _screen_lock():
-        return fn()
+        safety.guard(host)
+        try:
+            return fn()
+        except (OSError, AmigentdError, AmigaError) as e:
+            if (safety.testing() and safety.is_comms_failure(e) and not safety.held(host)
+                    and not isinstance(e, UncertainCompletion)):
+                safety.fail_closed(host, e, stage="during screen request", sent=True)
+            raise
 
 
 _join = join_path
@@ -3612,7 +3640,8 @@ def amiga_follow(source: str = "debug", local_path: str = "", stop: bool = False
         fetch = follow.file_fetch(own.read_from, own.stat, source)
     name = re.sub(r"[^A-Za-z0-9._-]+", "_", source.replace(":", "_")).strip("_") or "log"
     target = Path(local_path).expanduser() if local_path else paths.FOLDER / "follow" / secret.safe(_session().host) / f"{name}.log"
-    _session().followers[source] = follow.Follower(source, target, fetch, max(0.2, every), start).start()
+    _session().followers[source] = follow.Follower(
+        source, target, fetch, max(0.2, every), start, host=_session().host).start()
     return (f"following {source} into {target}, from now on (what is already there: "
             f"amiga_get or amiga_debug_log)")
 
@@ -3989,13 +4018,17 @@ def amiga_run(program: str, args: str = "", timeout: float = 60, cd: str = "",
         report.append(f"rc={result.rc}")
         if result.output.strip():
             report.append(f"output:\n{result.output.rstrip()}")
+    except UncertainCompletion as e:
+        # Must fail the MCP tool: a textual report must not look like success.
+        report.append(f"did not finish: {e}")
+        report.append("AMIGENT_TESTING: no automatic amiga_status after a dropped link")
+        raise UncertainCompletion("\n".join(report)) from e
     except AmigaError as e:
         report.append(f"did not finish: {e}")
         if e.code is None:  # the link is gone: a crash?
-            if safety.testing() or isinstance(e, UncertainCompletion) or safety.held(_session().host):
-                # AMIGENT_TESTING: never call amiga_status (or anything else) after a drop.
+            if safety.testing() or safety.held(_session().host):
                 report.append("AMIGENT_TESTING: no automatic amiga_status after a dropped link")
-                return "\n".join(report)
+                raise AmigaError("\n".join(report), e.code) from e
             time.sleep(5)
             try:
                 report.append(f"after reconnecting:\n{amiga_status()}")

@@ -182,9 +182,14 @@ class Amigentd:
             size = self._probe_planar() if self.protocol >= 3 else self._info()
         except OSError as e:
             self.close()
-            raise AmigentdError(f"amigentd at {self.host}:{self.port} not answering: {e}") from e
-        except AmigentdError:
+            err = AmigentdError(f"amigentd at {self.host}:{self.port} not answering: {e}")
+            if safety.testing():
+                safety.fail_closed(self.host, err, stage="before transmission", sent=False)
+            raise err from e
+        except AmigentdError as e:
             self.close()
+            if safety.testing() and safety.is_comms_failure(e):
+                safety.fail_closed(self.host, e, stage="before transmission", sent=False)
             raise
         self._apply_size(*size)
 
@@ -506,7 +511,7 @@ class Amigentd:
         except AmigentdRefused:
             raise
         except (OSError, AmigentdError, AssertionError) as e:
-            if safety.testing():
+            if safety.testing() and safety.is_comms_failure(e):
                 self.close()
                 safety.fail_closed(self.host, e, stage="during screen request", sent=True)
             if self.protocol < 2 and time.monotonic() - self._last_used < 100:
@@ -531,12 +536,17 @@ class Amigentd:
 
     def _once(self, fn):
         """For requests that must not be repeated: a broken link closes the socket."""
+        safety.guard(self.host)
         if not self._sock:
             self.connect()
         try:
             return fn()
-        except (OSError, AmigentdError):
+        except AmigentdRefused:
+            raise
+        except (OSError, AmigentdError) as e:
             self.close()  # a late reply must not be taken for the next command's
+            if safety.testing() and safety.is_comms_failure(e):
+                safety.fail_closed(self.host, e, stage="during screen once request", sent=True)
             raise
 
     def put(self, path: str, data: bytes) -> None:

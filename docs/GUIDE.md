@@ -906,16 +906,33 @@ or the close gadget ends it, C clears the log.
 - `AMIGENT_TESTING=1` is for external test orchestrators that must not talk to
   an Amiga again on their own after the link fails. With it set, a dropped
   command or screen link does **not** reconnect, does **not** repeat the
-  request, does **not** fall back to `amigactld`, and does **not** call
-  `amiga_status` (or keep polling a follower) afterwards. The original error
-  is kept: if the request may already have reached the Amiga, the error is an
-  *uncertain completion*; if it never left this PC, it says *not attempted*.
-  That Amiga is then **held** in this process until
+  request, does **not** fall back to `amigactld`, does **not** sweep the LAN
+  or read a plain-port hello to explain a refused TLS port, and does **not**
+  call `amiga_status` (or keep polling a follower) afterwards. The original
+  error is kept: if the request may already have reached the Amiga, the error
+  is an *uncertain completion* (`amigent.errors.UncertainCompletion`); if it
+  never left this PC, it says *not attempted*. MCP tools raise that error
+  (including `amiga_run`); they do not return an ordinary success string.
+  Ordinary daemon refusals and local validation errors are not treated as
+  communications loss. That Amiga is then **held** in this process until
   `amigent.safety.resume(name)` (or `resume()` for every held Amiga) is called
   after recovery is authorised. Clearing `AMIGENT_TESTING` does **not** clear
-  a hold, so the mode cannot silently turn back into ordinary reconnect
-  behaviour for an Amiga that already failed. With the variable off and no
-  hold, Amigent reconnects and follows up as before.
+  a hold. There is **no** MCP resume tool: a trusted host-side controller in
+  the same process calls `resume` after recovery verification.
+  **Hold lifecycle:** the hold is process-local (a restart clears it);
+  ATestFramework must keep its own taint; other processes are outside this
+  boundary unless separately controlled.
+  **Supported testing-mode scope:** command channel and screen-client paths
+  used by `amigent-server` (including `_with_ctl`, `_with_screen`, channel
+  `_one`/`pipeline`, `Amigentd._retry`/`_once`, notes on an existing link,
+  followers, and `amiga_machines` greetings for held Amigas). **Outside that
+  scope** (not claimed safe under this switch alone): the remote desktop
+  (`amigent-viewer`), the overview (`amigent-fleet`), `amigent-setup`, WinUAE
+  GDB, PiStorm SSH, serial capture, Aminet/HTTPS update checks, and power
+  commands — set the same environment for those processes only when they are
+  meant to honour it, or keep them stopped during testing-compatible runs.
+  With the variable off and no hold, Amigent reconnects and follows up as
+  before.
 - What `AMIGENT_REQUIRE_TLS` does not cover: the link to WinUAE's GDB server
   (`amiga_emulator`, `amiga_trace` on an emulator) is plain TCP on the PC;
   `amiga_pistorm` uses ssh and `amiga_serial_log` a local serial port. The

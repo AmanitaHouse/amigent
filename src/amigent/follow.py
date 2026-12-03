@@ -27,8 +27,9 @@ class Follower:
     """
 
     def __init__(self, source: str, target: Path, fetch: Callable[[int], tuple[int, bytes]],
-                 every: float = 1.0, start: int = 0):
+                 every: float = 1.0, start: int = 0, host: str = ""):
         self.source, self.target, self.fetch, self.every = source, target, fetch, every
+        self.host = host
         self.position = start
         self.written = 0
         self.lost_since: float | None = None
@@ -49,8 +50,15 @@ class Follower:
 
     def tick(self) -> None:
         """One look; the thread calls it, tests call it directly."""
+        if self.host and safety.held(self.host):
+            if self.lost_since is None:
+                self.lost_since = time.time()
+                self.error = "held"
+                self._mark("AMIGENT_TESTING: target held; stopped following")
+            self._stop.set()
+            return
         if safety.testing() and self.lost_since is not None:
-            # Do not keep polling a held or dropped Amiga under AMIGENT_TESTING.
+            # Do not keep polling a dropped Amiga under AMIGENT_TESTING.
             return
         try:
             position, data = self.fetch(self.position)
@@ -60,6 +68,8 @@ class Follower:
                 self.error = str(e) or type(e).__name__
                 self._mark(f"the Amiga does not answer: {self.error}")
                 if safety.testing():
+                    if self.host:
+                        safety.mark_held(self.host)
                     self._mark("AMIGENT_TESTING: stopped following after communications loss")
                     self._stop.set()
             return

@@ -540,9 +540,14 @@ class AmigaChannel(VolumeFlush):
                     self.policy.learn(self.sysinfo())
         except OSError as e:
             self.close()
-            raise AmigaError(f"cannot reach amigentd at {self.host}:{self.port}: {e}") from e
-        except AmigaError:
+            err = AmigaError(f"cannot reach amigentd at {self.host}:{self.port}: {e}")
+            if safety.testing():
+                safety.fail_closed(self.host, err, stage="before transmission", sent=False)
+            raise err from e
+        except AmigaError as e:
             self.close()
+            if safety.testing() and safety.is_comms_failure(e):
+                safety.fail_closed(self.host, e, stage="before transmission", sent=False)
             raise
 
     def close(self) -> None:
@@ -655,8 +660,14 @@ class AmigaChannel(VolumeFlush):
         Requests are small and answers to WRITE are one byte, so neither side
         can wedge the other with a full buffer.
         """
+        safety.guard(self.host)
         if not self._sock:
-            self.connect()
+            try:
+                self.connect()
+            except AmigaError as e:
+                if safety.testing() and safety.is_comms_failure(e):
+                    safety.fail_closed(self.host, e, stage="before transmission", sent=False)
+                raise
         for req in requests:  # all or nothing: a refusal halfway would leave answers in flight
             self._allow(req.cmd)
         results: list = [None] * len(requests)
@@ -666,6 +677,7 @@ class AmigaChannel(VolumeFlush):
             self._sync_packing()
             while got < len(requests):
                 while sent < len(requests) and sent - got < window:
+                    safety.guard(self.host)
                     self._sock.settimeout(self.timeout)
                     self._put(requests[sent])
                     asked[sent] = self._asked
@@ -680,8 +692,10 @@ class AmigaChannel(VolumeFlush):
                         raise
                     results[got] = e
                 got += 1
-        except (OSError, AmigaError):
+        except (OSError, AmigaError) as e:
             self.close()  # half-read answers: nothing after this point lines up any more
+            if safety.testing() and safety.is_comms_failure(e):
+                safety.fail_closed(self.host, e, stage="during pipeline", sent=sent > 0)
             raise
         return results
 
@@ -746,17 +760,33 @@ class AmigaChannel(VolumeFlush):
 
     def _one(self, req: Request):
         """A single request with its own patience. No answer means the link is gone."""
+        safety.guard(self.host)
+        sent = False
         if not self._sock:
-            self.connect()
+            try:
+                self.connect()
+            except AmigaError as e:
+                if safety.testing() and safety.is_comms_failure(e):
+                    safety.fail_closed(self.host, e, stage="before transmission", sent=False)
+                raise
         try:
             self._sync_packing()
             self._sock.settimeout(self.timeout)
             self._put(req)
+            sent = True
             self._sock.settimeout(max(req.wait, self.timeout))
             self._status()
             return req.read(self)
-        except OSError:
+        except OSError as e:
             self.close()  # a late answer must not be taken for the next request's
+            if safety.testing():
+                safety.fail_closed(self.host, e, stage="during command", sent=sent)
+            raise
+        except AmigaError as e:
+            if e.code is None:
+                self.close()
+                if safety.testing() and safety.is_comms_failure(e):
+                    safety.fail_closed(self.host, e, stage="during command", sent=sent)
             raise
 
     def delete(self, path: str) -> None:

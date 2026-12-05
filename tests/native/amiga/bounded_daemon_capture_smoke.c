@@ -10,7 +10,8 @@
 #include "../../../src/native/amiga/daemon/bounded_output_capture.h"
 
 #define CEILING 64UL
-#define OUT_PATH "DH1:Harness/daemon-smoke-out"
+#define OUT_ROOT "RAM:atest-harness"
+#define OUT_PATH "RAM:atest-harness/daemon-smoke-out"
 #define ORACLE_OUT "ATEST_ORACLE_OK"
 
 static int fails;
@@ -46,27 +47,28 @@ static BOOL run_cmd(CONST_STRPTR cmd, ULONG ceiling, BOOL expect_trip, LONG *rc_
     UBYTE buf[160];
     LONG n;
 
-    expect(amigent_bound_admit(ceiling, &budget), (CONST_STRPTR) "admit");
-    Printf((CONST_STRPTR) "  budget=%lu\n", budget);
-
     cap = (struct amigent_bounded_capture *)AllocVec(
         sizeof(*cap), MEMF_PUBLIC | MEMF_CLEAR);
     if (!cap) {
         expect(FALSE, (CONST_STRPTR) "AllocVec capture");
         return FALSE;
     }
+    expect(amigent_bound_reserve(ceiling, &budget, (APTR)cap),
+           (CONST_STRPTR) "reserve");
+    Printf((CONST_STRPTR) "  budget=%lu\n", budget);
 
     in = Open((CONST_STRPTR) "NIL:", MODE_OLDFILE);
     errfh = Open((CONST_STRPTR) "NIL:", MODE_NEWFILE);
     if (!in || !errfh) {
         if (in) Close(in);
         if (errfh) Close(errfh);
+        amigent_bound_release((APTR)cap);
         FreeVec(cap);
         expect(FALSE, (CONST_STRPTR) "NIL: setup (err stream actual open)");
         return FALSE;
     }
     cap->err_stream_ok = TRUE;
-    out = amigent_bounded_capture_open(cap, ceiling, ceiling, FALSE);
+    out = amigent_bounded_capture_open(cap, ceiling, ceiling, FALSE, (APTR)cap);
     if (!out) {
         Close(in);
         Close(errfh);
@@ -74,6 +76,7 @@ static BOOL run_cmd(CONST_STRPTR cmd, ULONG ceiling, BOOL expect_trip, LONG *rc_
             expect(FALSE, (CONST_STRPTR) "bound open uncertain — retaining");
             return FALSE; /* retain cap */
         }
+        amigent_bound_release((APTR)cap);
         FreeVec(cap);
         expect(FALSE, (CONST_STRPTR) "bound open");
         return FALSE;
@@ -92,6 +95,16 @@ static BOOL run_cmd(CONST_STRPTR cmd, ULONG ceiling, BOOL expect_trip, LONG *rc_
     expect(cap->final_tripped == expect_trip, (CONST_STRPTR) "final trip expectation");
     expect(cap->final_written <= ceiling, (CONST_STRPTR) "final_written within ceiling");
 
+    {
+        BPTR root;
+        if (!(root = Lock((CONST_STRPTR)OUT_ROOT, SHARED_LOCK))) {
+            root = CreateDir((CONST_STRPTR)OUT_ROOT);
+            if (root)
+                UnLock(root);
+        } else {
+            UnLock(root);
+        }
+    }
     mf = Open((CONST_STRPTR)OUT_PATH, MODE_NEWFILE);
     expect(mf != (BPTR)0, (CONST_STRPTR) "materialise open");
     if (mf) {
@@ -115,6 +128,7 @@ static BOOL run_cmd(CONST_STRPTR cmd, ULONG ceiling, BOOL expect_trip, LONG *rc_
     }
 
     amigent_bounded_capture_release(cap);
+    amigent_bound_release((APTR)cap);
     FreeVec(cap);
     Close(in);
     Close(errfh);

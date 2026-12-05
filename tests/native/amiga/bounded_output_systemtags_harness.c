@@ -1,5 +1,5 @@
 /*
- * R94/R95/R96 harness — reusable bounded_output_capture.h.
+ * R94/R95/R96/R97 harness — reusable bounded_output_capture.h.
  * Capture state is AllocVec-owned (not stack). Finalize before materialise.
  * Not production amigentd. resource_safe_ready stays false.
  */
@@ -16,7 +16,8 @@
 #define ORACLE_CMD "C:Echo ATEST_ORACLE_OK"
 #define ORACLE_OUT "ATEST_ORACLE_OK"
 #define WRITER_CMD "bounded_flood_writer"
-#define MAT_PATH "DH1:Harness/harness-mat-out"
+#define MAT_ROOT "RAM:atest-harness"
+#define MAT_PATH "RAM:atest-harness/mat-out"
 
 struct case_metrics {
     const char *name;
@@ -47,6 +48,25 @@ struct case_metrics {
 
 static int g_failures;
 static struct Library *DosBase;
+/* Harness reservation owner token (stand-in for struct run *). */
+static ULONG g_owner_token = 1;
+
+static APTR harness_owner(void)
+{
+    return (APTR)&g_owner_token;
+}
+
+static BOOL harness_reserve(ULONG ceiling)
+{
+    ULONG budget = 0;
+
+    return amigent_bound_reserve(ceiling, &budget, harness_owner());
+}
+
+static void harness_release(void)
+{
+    amigent_bound_release(harness_owner());
+}
 
 static void fail(CONST_STRPTR msg)
 {
@@ -150,6 +170,14 @@ static BOOL finalize_session(struct amigent_bounded_capture *c, struct case_metr
     if (m)
         fill_final_metrics(m, c);
     if (do_materialise) {
+        BPTR root;
+        if (!(root = Lock((CONST_STRPTR)MAT_ROOT, SHARED_LOCK))) {
+            root = CreateDir((CONST_STRPTR)MAT_ROOT);
+            if (root)
+                UnLock(root);
+        } else {
+            UnLock(root);
+        }
         BPTR mf = Open((CONST_STRPTR)MAT_PATH, MODE_NEWFILE);
         if (!mf) {
             fail((CONST_STRPTR) "materialise open");
@@ -175,6 +203,7 @@ static BOOL finalize_session(struct amigent_bounded_capture *c, struct case_metr
         }
     }
     amigent_bounded_capture_release(c);
+    harness_release();
     return TRUE;
 }
 
@@ -186,6 +215,7 @@ static struct amigent_bounded_capture *alloc_cap(void)
 
 static void free_cap(struct amigent_bounded_capture *c)
 {
+    harness_release();
     if (c && !c->uncertain)
         FreeVec(c);
     /* Uncertain: retain full capture state (R95/R96). */
@@ -197,8 +227,8 @@ static void case_alloc_accounting(void)
     ULONG echo_reserve;
 
     Printf((CONST_STRPTR) "CASE alloc_accounting\n");
-    expect(amigent_bound_admit(CEILING, &budget), (CONST_STRPTR) "admit ceiling");
-    expect(!amigent_bound_admit(0, NULL), (CONST_STRPTR) "refuse zero ceiling");
+    expect(amigent_bound_resources_ok(CEILING, &budget), (CONST_STRPTR) "admit ceiling");
+    expect(!amigent_bound_resources_ok(0, NULL), (CONST_STRPTR) "refuse zero ceiling");
     echo_reserve = amigent_bound_echo_reserve();
     Printf((CONST_STRPTR) "  ceiling=%lu budget=%lu echo_reserve=%lu "
                           "handler_stack=%lu runner_stack=%lu cmd_stack=%lu\n",
@@ -230,7 +260,17 @@ static void case_dos_exact_and_span(void)
         fail((CONST_STRPTR) "AllocVec capture");
         return;
     }
-    out = amigent_bounded_capture_open(cap, 32, 32, FALSE);
+    if (!harness_reserve(32)) {
+
+        fail((CONST_STRPTR) "reserve");
+
+        free_cap(cap);
+
+        return;
+
+    }
+
+    out = amigent_bounded_capture_open(cap, 32, 32, FALSE, harness_owner());
     if (!out) {
         fail((CONST_STRPTR) "setup open_bound");
         free_cap(cap);
@@ -260,7 +300,17 @@ static void case_dos_exact_and_span(void)
         fail((CONST_STRPTR) "AllocVec span");
         return;
     }
-    out = amigent_bounded_capture_open(cap, 10, 10, FALSE);
+    if (!harness_reserve(10)) {
+
+        fail((CONST_STRPTR) "reserve");
+
+        free_cap(cap);
+
+        return;
+
+    }
+
+    out = amigent_bounded_capture_open(cap, 10, 10, FALSE, harness_owner());
     if (!out) {
         fail((CONST_STRPTR) "setup span");
         free_cap(cap);
@@ -288,7 +338,7 @@ static void case_echo_oracle(void)
     memset(&m, 0, sizeof m);
     m.name = "echo_oracle";
     Printf((CONST_STRPTR) "CASE echo_oracle\n");
-    expect(amigent_bound_admit(CEILING, &budget), (CONST_STRPTR) "echo admit");
+    expect(amigent_bound_resources_ok(CEILING, &budget), (CONST_STRPTR) "echo admit");
     m.budget = budget;
     nil = Open((CONST_STRPTR) "NIL:", MODE_OLDFILE);
     if (!nil) {
@@ -301,7 +351,17 @@ static void case_echo_oracle(void)
         fail((CONST_STRPTR) "AllocVec echo");
         return;
     }
-    out = amigent_bounded_capture_open(cap, CEILING, CEILING, FALSE);
+    if (!harness_reserve(CEILING)) {
+
+        fail((CONST_STRPTR) "reserve");
+
+        free_cap(cap);
+
+        return;
+
+    }
+
+    out = amigent_bounded_capture_open(cap, CEILING, CEILING, FALSE, harness_owner());
     if (!out) {
         Close(nil);
         free_cap(cap);
@@ -367,7 +427,17 @@ static void case_systemtags_flood_writer(void)
         fail((CONST_STRPTR) "AllocVec flood");
         return;
     }
-    out = amigent_bounded_capture_open(cap, CEILING, CEILING, FALSE);
+    if (!harness_reserve(CEILING)) {
+
+        fail((CONST_STRPTR) "reserve");
+
+        free_cap(cap);
+
+        return;
+
+    }
+
+    out = amigent_bounded_capture_open(cap, CEILING, CEILING, FALSE, harness_owner());
     if (!out) {
         Close(nil);
         free_cap(cap);
@@ -419,7 +489,17 @@ static void case_buffered_flush(void)
         fail((CONST_STRPTR) "AllocVec buffered");
         return;
     }
-    out = amigent_bounded_capture_open(cap, 24, 24, TRUE);
+    if (!harness_reserve(24)) {
+
+        fail((CONST_STRPTR) "reserve");
+
+        free_cap(cap);
+
+        return;
+
+    }
+
+    out = amigent_bounded_capture_open(cap, 24, 24, TRUE, harness_owner());
     if (!out) {
         fail((CONST_STRPTR) "setup buffered");
         free_cap(cap);
@@ -458,7 +538,17 @@ static void case_finalize_requires_handover_metrics(void)
         fail((CONST_STRPTR) "AllocVec");
         return;
     }
-    out = amigent_bounded_capture_open(cap, 16, 16, FALSE);
+    if (!harness_reserve(16)) {
+
+        fail((CONST_STRPTR) "reserve");
+
+        free_cap(cap);
+
+        return;
+
+    }
+
+    out = amigent_bounded_capture_open(cap, 16, 16, FALSE, harness_owner());
     if (!out) {
         fail((CONST_STRPTR) "open");
         free_cap(cap);
@@ -495,7 +585,17 @@ static void case_unexpected_close_fails_closed(void)
         fail((CONST_STRPTR) "AllocVec");
         return;
     }
-    out = amigent_bounded_capture_open(cap, 16, 16, FALSE);
+    if (!harness_reserve(16)) {
+
+        fail((CONST_STRPTR) "reserve");
+
+        free_cap(cap);
+
+        return;
+
+    }
+
+    out = amigent_bounded_capture_open(cap, 16, 16, FALSE, harness_owner());
     if (!out) {
         fail((CONST_STRPTR) "open");
         free_cap(cap);
@@ -535,7 +635,17 @@ static void case_materialise_null_fails(void)
         fail((CONST_STRPTR) "AllocVec");
         return;
     }
-    out = amigent_bounded_capture_open(cap, 16, 16, FALSE);
+    if (!harness_reserve(16)) {
+
+        fail((CONST_STRPTR) "reserve");
+
+        free_cap(cap);
+
+        return;
+
+    }
+
+    out = amigent_bounded_capture_open(cap, 16, 16, FALSE, harness_owner());
     if (!out) {
         fail((CONST_STRPTR) "open");
         free_cap(cap);
@@ -561,21 +671,38 @@ static void case_materialise_null_fails(void)
 static void case_exclusive_and_uncertain_admit(void)
 {
     ULONG budget = 0;
+    static ULONG owner_a = 0xA;
+    static ULONG owner_b = 0xB;
 
     Printf((CONST_STRPTR) "CASE exclusive_and_uncertain_admit\n");
-    expect(amigent_bound_confined_begin(), (CONST_STRPTR) "first confined begin");
-    expect(!amigent_bound_confined_begin(), (CONST_STRPTR) "second confined refused");
-    expect(!amigent_bound_admit(32, &budget), (CONST_STRPTR) "admit blocked while confined");
-    amigent_bound_confined_end();
-    expect(amigent_bound_admit(32, &budget), (CONST_STRPTR) "admit after confined end");
+    expect(amigent_bound_can_admit_new(), (CONST_STRPTR) "slot free initially");
+    expect(amigent_bound_reserve(32, &budget, (APTR)&owner_a),
+           (CONST_STRPTR) "owner A reserves");
+    expect(!amigent_bound_can_admit_new(), (CONST_STRPTR) "slot busy after reserve");
+    expect(!amigent_bound_reserve(32, &budget, (APTR)&owner_b),
+           (CONST_STRPTR) "owner B competing reserve refused");
+    expect(amigent_bound_owned_ok(32, &budget, (APTR)&owner_a),
+           (CONST_STRPTR) "owner A owned_ok proceeds");
+    expect(!amigent_bound_owned_ok(32, &budget, (APTR)&owner_b),
+           (CONST_STRPTR) "owner B owned_ok refused");
+    amigent_bound_release((APTR)&owner_a);
+    expect(amigent_bound_can_admit_new(), (CONST_STRPTR) "slot free after release");
+    expect(amigent_bound_reserve(32, &budget, (APTR)&owner_b),
+           (CONST_STRPTR) "owner B reserves after release");
+    amigent_bound_release((APTR)&owner_b);
 
+    expect(amigent_bound_reserve(32, &budget, (APTR)&owner_a),
+           (CONST_STRPTR) "A reserves for uncertain gate");
     amigent_bound_uncertain_live = 1;
-    expect(!amigent_bound_admit(32, &budget), (CONST_STRPTR) "admit blocked while uncertain");
-    expect(!amigent_bound_confined_begin(), (CONST_STRPTR) "confined begin blocked while uncertain");
+    expect(!amigent_bound_owned_ok(32, &budget, (APTR)&owner_a),
+           (CONST_STRPTR) "owned_ok blocked while uncertain");
+    expect(!amigent_bound_reserve(32, &budget, (APTR)&owner_b),
+           (CONST_STRPTR) "new reserve blocked while uncertain");
     amigent_bound_uncertain_live = 0;
-    expect(amigent_bound_confined_begin(), (CONST_STRPTR) "confined begin after clear");
-    amigent_bound_confined_end();
+    amigent_bound_release((APTR)&owner_a);
+    expect(amigent_bound_can_admit_new(), (CONST_STRPTR) "slot free after uncertain clear");
 }
+
 
 static void case_admit_ceiling_bounds(void)
 {

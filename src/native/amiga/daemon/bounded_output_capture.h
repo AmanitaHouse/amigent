@@ -105,8 +105,10 @@ static ULONG amigent_bound_echo_reserve(void)
 
 /* Any unresolved uncertain session blocks all further confined admits. */
 static volatile ULONG amigent_bound_uncertain_live;
-/* Exclusive confined EXEC slot held through runner/capture completion (+ orphan). */
+/* Exclusive confined EXEC reservation held through transmission/cleanup/orphan. */
 static volatile ULONG amigent_bound_confined_live;
+/* Owner token (struct run *) bound to the live reservation. */
+static volatile APTR amigent_bound_confined_owner;
 
 struct amigent_bounded_capture {
     struct Task *parent;
@@ -156,7 +158,11 @@ struct amigent_bounded_capture {
     ULONG overhead_fh_band;
 };
 
-static BOOL amigent_bound_admit(ULONG ceiling, ULONG *budget_out)
+/*
+ * Resource checks only (ceiling/budget/free mem). No exclusive-slot test.
+ * Used by owned-reservation validation after a run already holds the slot.
+ */
+static BOOL amigent_bound_resources_ok(ULONG ceiling, ULONG *budget_out)
 {
     ULONG budget = 0;
     ULONG free_mem;
@@ -164,10 +170,6 @@ static BOOL amigent_bound_admit(ULONG ceiling, ULONG *budget_out)
 
     if (!amigent_bound_ceiling_ok(ceiling))
         return FALSE;
-    if (amigent_bound_uncertain_live > 0)
-        return FALSE; /* any unresolved uncertainty blocks further admits */
-    if (amigent_bound_confined_live > 0)
-        return FALSE; /* exclusive confined slot busy */
     if (!amigent_bound_budget_bytes_safe(ceiling, &budget))
         return FALSE;
     if (budget_out)
@@ -181,23 +183,66 @@ static BOOL amigent_bound_admit(ULONG ceiling, ULONG *budget_out)
     return TRUE;
 }
 
-static BOOL amigent_bound_confined_begin(void)
+/* True when a *new* execution may attempt reserve (no live owner, no uncertainty). */
+static BOOL amigent_bound_can_admit_new(void)
 {
+    return amigent_bound_uncertain_live == 0 && amigent_bound_confined_live == 0;
+}
+
+/*
+ * New-execution admission: acquire exclusive reservation bound to owner.
+ * Competing callers fail while the reservation is held.
+ */
+static BOOL amigent_bound_reserve(ULONG ceiling, ULONG *budget_out, APTR owner)
+{
+    if (!owner)
+        return FALSE;
+    if (amigent_bound_uncertain_live > 0)
+        return FALSE;
+    if (!amigent_bound_resources_ok(ceiling, budget_out))
+        return FALSE;
     Forbid();
     if (amigent_bound_uncertain_live > 0 || amigent_bound_confined_live > 0) {
         Permit();
         return FALSE;
     }
     amigent_bound_confined_live = 1;
+    amigent_bound_confined_owner = owner;
     Permit();
     return TRUE;
 }
 
-static void amigent_bound_confined_end(void)
+/*
+ * Owned-reservation validation: owner may proceed; does not refuse own slot.
+ * Still refuses on uncertainty or mismatched owner.
+ */
+static BOOL amigent_bound_owned_ok(ULONG ceiling, ULONG *budget_out, APTR owner)
 {
+    BOOL own;
+
+    if (!owner)
+        return FALSE;
+    if (amigent_bound_uncertain_live > 0)
+        return FALSE;
     Forbid();
-    if (amigent_bound_confined_live)
+    own = (amigent_bound_confined_live > 0 &&
+           amigent_bound_confined_owner == owner);
+    Permit();
+    if (!own)
+        return FALSE;
+    return amigent_bound_resources_ok(ceiling, budget_out);
+}
+
+/* Release only if caller still owns the reservation. */
+static void amigent_bound_release(APTR owner)
+{
+    if (!owner)
+        return;
+    Forbid();
+    if (amigent_bound_confined_live > 0 && amigent_bound_confined_owner == owner) {
         amigent_bound_confined_live = 0;
+        amigent_bound_confined_owner = NULL;
+    }
     Permit();
 }
 
@@ -278,10 +323,14 @@ static void amigent_bound_handler_finish(struct amigent_bounded_capture *c)
 
     if (!c)
         return;
+    /*
+     * R97: copy parent/sig, detach parent (no late Signal to a departed task),
+     * set dead, then Signal using locals. Preserve c->parent_sig until the
+     * parent releases the AllocSignal bit after acknowledgement.
+     */
     parent = c->parent;
     parent_sig = c->parent_sig;
     c->parent = NULL;
-    c->parent_sig = -1;
     c->port = NULL;
     c->handler = NULL;
     c->dead = TRUE; /* final shared-state ownership handover */
@@ -307,9 +356,14 @@ static void AMIGENT_SAVEDS amigent_bound_handler_entry(void)
         return;
     }
     c->port = port;
-    c->ready = TRUE;
-    if (c->parent && c->parent_sig >= 0)
-        Signal(c->parent, 1UL << c->parent_sig);
+    {
+        struct Task *parent = c->parent;
+        BYTE parent_sig = c->parent_sig;
+
+        c->ready = TRUE;
+        if (parent && parent_sig >= 0)
+            Signal(parent, 1UL << parent_sig);
+    }
 
     waitmask = 1UL << port->mp_SigBit;
     while (!c->die) {
@@ -376,11 +430,10 @@ static void amigent_bound_mark_uncertain(struct amigent_bounded_capture *c)
     c->capture_complete = FALSE;
     c->shutdown_acked = FALSE;
     /*
-     * Detach from parent so a live handler cannot Signal a departed parent
-     * after uncertain shutdown.
+     * Detach parent so a live handler cannot Signal a departed parent.
+     * Preserve parent_sig until the parent FreeSignal after ack / abandon.
      */
     c->parent = NULL;
-    c->parent_sig = -1;
 }
 
 static void amigent_bound_signal_die(struct amigent_bounded_capture *c)
@@ -406,14 +459,16 @@ static void amigent_bound_signal_die(struct amigent_bounded_capture *c)
 
 static BPTR amigent_bounded_capture_open(struct amigent_bounded_capture *c,
                                          ULONG ceiling, ULONG store_cap,
-                                         BOOL with_dos_buffer)
+                                         BOOL with_dos_buffer, APTR owner)
 {
     struct FileHandle *fh;
     UBYTE *store = NULL;
     UBYTE *dosbuf = NULL;
     ULONG budget;
 
-    if (!c || store_cap < ceiling || !amigent_bound_admit(ceiling, &budget))
+    /* Owner must already hold the exclusive reservation (c_exec/reserve). */
+    if (!c || store_cap < ceiling ||
+        !amigent_bound_owned_ok(ceiling, &budget, owner))
         return (BPTR)0;
 
     amigent_bound_clear(c);

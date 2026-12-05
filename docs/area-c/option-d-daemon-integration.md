@@ -1,24 +1,24 @@
 # Option D — daemon integration (draft confined EXEC)
 
-## R94/R95/R96 residual
+## R97 — exclusive reservation ownership
 
-1. **Finalize** — Flush, Close, handler shutdown ack (final shared-state handover),
-   then latch authoritative `final_*` metrics. Unexpected Flush/Close failure
-   (non-overflow) → `capture io failure` / incomplete; overflow Flush while
-   tripped is recorded as `overflow_flush` and does not masquerade as success
-   without trip handling.
-2. **Materialise** — Write final store; **Close** outcome recorded (`mat_close_ok`).
-3. **send_output** — Copy failure category before `FreeVec(r)`; require
-   `size == final_store_len` before transmission; sticky overflow still
-   `output limit`.
-4. **Handler exit** — Clear parent/sig, set `dead` (handover), signal using
-   locals only; `signal_die` re-checks against exit; uncertain detaches parent.
-5. **Admit** — Explicit `AMIGENT_BOUND_CEILING_MAX`; overflow-safe budget;
-   exclusive `confined_live` through runner completion including orphan;
-   any `uncertain_live` blocks further confined admits.
-6. **RAM:** — `ram-handler` path or SegList = verified; empty Handler+SegList
-   with live task requires create/delete probe (operator-attested bound).
-   Arbitrary `dol_Task` alone is not volatility proof.
+1. **New-execution admission** — `amigent_bound_reserve(ceiling, budget, owner)`
+   acquires the exclusive slot bound to the admitted `struct run *`.
+2. **Owned-reservation validation** — `amigent_bound_owned_ok` lets the owner
+   proceed (runner + `capture_open`); competing reserves are refused (`exec capture busy`).
+3. **Lifetime lifetime** — held through transmission, cleanup, and orphan
+   dispose (`release_run_reservation`); not released at command completion alone.
+4. **Handler signals** — `parent_sig` preserved until parent `FreeSignal` after
+   ack; parent pointer detached before Signal so no late signal to a departed parent.
+5. **RAM volatility** — Handler BSTR `ram-handler` (non-mutating). Cleared path
+   requires operator attestation via shared Lock of `S:amigent.ram-volatile`.
+   No `RAM:.amigent-volprobe` create/delete; SegList alone is insufficient.
+
+## Prior residual (R94–R96)
+
+Finalize metrics after Flush/Close/handover; unexpected I/O vs overflow;
+`mat_close_ok` + exact length before send; copy failure category before
+`FreeVec(r)`; ceiling/overflow-safe budget arithmetic.
 
 ## Non-claims
 

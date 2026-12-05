@@ -4683,6 +4683,7 @@ static BOOL c_volumes(struct link *l)
 }
 
 #include "exec_scratch.h"
+#include "bounded_output_capture.h"
 
 /* EXEC: a runner process calls SystemTags, so the channel can watch the clock
  * and break the command. Whoever finishes last frees the run. */
@@ -4690,20 +4691,50 @@ struct run {
     struct Task *chan;
     BYTE sig;
     volatile BOOL done, orphan;
-    LONG rc, err;
+    LONG rc, err;                    /* command rc / IoErr — independent of capture */
     BPTR dir;
     char *line;
     char name[32];
     struct amigent_scratch scratch;  /* out[] holds classic or confined path */
     BOOL confined;                   /* arg=1: reply carries a cleanup byte */
     UBYTE cleanup;                   /* AMIGENT_SCRATCH_CLEANUP_* */
+    BOOL overflow_tripped;           /* sticky Write ceiling during capture */
+    BOOL capture_ok;                 /* finalize succeeded */
+    BOOL materialise_ok;
+    BOOL capture_uncertain;
+    BOOL capture_io_fail;            /* unexpected Flush/Close (not overflow) */
+    LONG capture_err;                /* open/finalize/materialise fault */
+    ULONG final_store_len;           /* authoritative post-handover length */
+    BOOL mat_close_ok;               /* Close of materialised scratch */
+    BOOL reservation_held;           /* exclusive confined reservation owned */
 };
 
-/* True when the DOS device named RAM uses a ram-handler (volatile). */
+static void release_run_reservation(struct run *r);
+
+/*
+ * RAM: volatility for confined EXEC (R97).
+ *
+ * Non-mutating identity: Handler BSTR names ram-handler.
+ * Cleared Handler path (common post-boot ROM-resident): SegList alone is NOT
+ * sufficient, and no create/delete probe (would truncate foreign files).
+ * Operator-attested policy: shared Lock of S:amigent.ram-volatile (non-RAM
+ * volume). Host AMIGENT_EXEC_VOLATILE_OK remains required separately.
+ */
+static BOOL ram_operator_attested(void)
+{
+    BPTR lk = Lock("S:amigent.ram-volatile", SHARED_LOCK);
+
+    if (!lk)
+        return FALSE;
+    UnLock(lk);
+    return TRUE;
+}
+
 static BOOL ram_device_is_volatile(void)
 {
     struct DosList *dl;
-    BOOL ok = FALSE;
+    BOOL handler_ok = FALSE;
+    BOOL cleared_path = FALSE;
     UBYTE *handler;
     char buf[80];
     int n, i;
@@ -4717,7 +4748,12 @@ static BOOL ram_device_is_volatile(void)
               (name[3] == 'M' || name[3] == 'm')))
             continue;
         handler = BADDR(dl->dol_misc.dol_handler.dol_Handler);
-        if (!handler || handler[0] == 0 || handler[0] >= sizeof(buf))
+        if (!handler || handler[0] == 0) {
+            /* Empty path: not identity proof. Attestation may cover this case. */
+            cleared_path = TRUE;
+            break;
+        }
+        if (handler[0] >= sizeof(buf))
             break;
         n = handler[0];
         for (i = 0; i < n; i++) {
@@ -4725,7 +4761,6 @@ static BOOL ram_device_is_volatile(void)
             buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
         }
         buf[n] = 0;
-        /* Manual scan: Apollo amigentd is -nostdlib (no strstr). */
         {
             int has_ram = 0, has_handler = 0, j;
             for (j = 0; buf[j]; j++) {
@@ -4737,12 +4772,16 @@ static BOOL ram_device_is_volatile(void)
                     has_handler = 1;
             }
             if (has_ram && has_handler)
-                ok = TRUE;
+                handler_ok = TRUE;
         }
         break;
     }
     UnLockDosList(LDF_DEVICES | LDF_READ);
-    return ok;
+    if (handler_ok)
+        return TRUE;
+    if (cleared_path)
+        return ram_operator_attested();
+    return FALSE;
 }
 
 static int amiga_delete_path(const char *path)
@@ -4798,42 +4837,179 @@ static BPTR copy_path(void)
 static void AMIGENT_SAVEDS runner_main(void)
 {
     struct run *r;
-    BPTR in, out, old = 0;
+    BPTR in, out, errfh = 0, old = 0;
     BOOL orphan;
+    struct amigent_bounded_capture *bound = NULL;
 
     Wait(SIGBREAKF_CTRL_F);
     r = FindTask(NULL)->tc_UserData;
     if (r->dir)
-        old = CurrentDir(r->dir);  /* the shell starts in a copy of it */
+        old = CurrentDir(r->dir);
     in = Open("NIL:", MODE_OLDFILE);
-    /* Confined: file already created exclusively. Classic: MODE_NEWFILE creates. */
-    out = Open(r->scratch.out, r->confined ? MODE_READWRITE : MODE_NEWFILE);
-    if (out && !r->confined)
-        r->scratch.owned_out = TRUE;  /* classic capture: we created/replaced this name */
     r->rc = -1;
-    if (in && out) {
-        r->rc = SystemTags(r->line, SYS_Input, in, SYS_Output, out,
-                           NP_Error, out, NP_CloseError, FALSE, NP_Name, (ULONG)r->name,
-                           NP_Path, copy_path(),
-                           NP_StackSize, 65536, NP_Priority, 0, NP_WindowPtr, -1, TAG_END);
-        if (r->rc == -1)
+    r->err = 0;
+    r->overflow_tripped = FALSE;
+    r->capture_ok = FALSE;
+    r->materialise_ok = FALSE;
+    r->capture_uncertain = FALSE;
+    r->capture_io_fail = FALSE;
+    r->capture_err = 0;
+    r->final_store_len = 0;
+    r->mat_close_ok = FALSE;
+    /* reservation_held set by c_exec before CreateNewProc */
+
+    if (r->confined) {
+        ULONG ceiling = r->scratch.max_bytes;
+        ULONG store_cap = ceiling;
+        ULONG budget = 0;
+
+        /*
+         * R94/R97: owner validates resources against held reservation — never
+         * re-acquires. Finalize before materialise. SYS_Output alone carries
+         * capture.
+         */
+        if (!amigent_bound_owned_ok(ceiling, &budget, r)) {
+            r->capture_err = ERROR_NO_FREE_STORE;
+            r->err = ERROR_NO_FREE_STORE;
+        } else {
+            errfh = Open("NIL:", MODE_NEWFILE);
+            bound = AllocVec(sizeof(*bound), MEMF_PUBLIC | MEMF_CLEAR);
+            if (!in) {
+                r->capture_err = IoErr() ? IoErr() : ERROR_NO_FREE_STORE;
+                r->err = r->capture_err;
+            } else if (!errfh) {
+                r->capture_err = IoErr() ? IoErr() : ERROR_NO_FREE_STORE;
+                r->err = r->capture_err;
+            } else if (!bound) {
+                r->capture_err = ERROR_NO_FREE_STORE;
+                r->err = ERROR_NO_FREE_STORE;
+            } else {
+                bound->err_stream_ok = TRUE;
+                out = amigent_bounded_capture_open(bound, ceiling, store_cap, FALSE, r);
+                if (!out) {
+                    if (bound->uncertain) {
+                        r->capture_uncertain = TRUE;
+                        bound = NULL; /* retain */
+                    } else {
+                        FreeVec(bound);
+                        bound = NULL;
+                    }
+                    r->capture_err = ERROR_NO_FREE_STORE;
+                    r->err = ERROR_NO_FREE_STORE;
+                } else {
+                    r->rc = SystemTags(r->line, SYS_Input, in, SYS_Output, out,
+                                       NP_CloseOutput, FALSE,
+                                       NP_Error, errfh, NP_CloseError, FALSE,
+                                       NP_Name, (ULONG)r->name,
+                                       NP_Path, copy_path(),
+                                       NP_StackSize, AMIGENT_BOUND_CMD_STACK,
+                                       NP_Priority, 0, NP_WindowPtr, -1, TAG_END);
+                    if (r->rc == -1)
+                        r->err = IoErr();
+
+                    if (!amigent_bounded_capture_finalize(bound)) {
+                        /*
+                         * R94: unexpected Flush/Close after handover is incomplete
+                         * capture (not lifetime uncertainty). Only unacked shutdown
+                         * retains the capture and sets capture_uncertain.
+                         */
+                        r->capture_ok = FALSE;
+                        r->overflow_tripped = bound->final_tripped || bound->overflow_flush;
+                        r->final_store_len = bound->final_store_len;
+                        r->capture_err = ERROR_NO_FREE_STORE;
+                        if (bound->uncertain) {
+                            r->capture_uncertain = TRUE;
+                            /* Parent owns AllocSignal; release bit after detach. */
+                            if (bound->parent_sig >= 0) {
+                                FreeSignal(bound->parent_sig);
+                                bound->parent_sig = -1;
+                            }
+                            bound = NULL; /* retain until operator recovery */
+                        } else {
+                            r->capture_io_fail = bound->unexpected_io_fail;
+                            amigent_bounded_capture_release(bound);
+                            FreeVec(bound);
+                            bound = NULL;
+                        }
+                    } else {
+                        r->capture_ok = TRUE;
+                        r->capture_io_fail = FALSE;
+                        r->overflow_tripped = bound->final_tripped;
+                        r->final_store_len = bound->final_store_len;
+                        {
+                            BPTR mf = Open(r->scratch.out, MODE_NEWFILE);
+                            if (!mf) {
+                                r->materialise_ok = FALSE;
+                                r->mat_close_ok = FALSE;
+                                r->capture_err = IoErr() ? IoErr() : ERROR_DISK_FULL;
+                            } else {
+                                r->materialise_ok =
+                                    amigent_bounded_capture_materialise(bound, mf);
+                                if (!r->materialise_ok)
+                                    r->capture_err =
+                                        IoErr() ? IoErr() : ERROR_DISK_FULL;
+                                /* R94: scratch materialisation Close is authoritative. */
+                                r->mat_close_ok = Close(mf) ? TRUE : FALSE;
+                                if (!r->mat_close_ok) {
+                                    r->materialise_ok = FALSE;
+                                    if (!r->capture_err)
+                                        r->capture_err = IoErr() ? IoErr()
+                                                                 : ERROR_DISK_FULL;
+                                }
+                                r->scratch.owned_out = TRUE;
+                            }
+                        }
+                        amigent_bounded_capture_release(bound);
+                        FreeVec(bound);
+                        bound = NULL;
+                    }
+                }
+            }
+            if (errfh)
+                Close(errfh);
+            if (bound) {
+                FreeVec(bound);
+                bound = NULL;
+            }
+        }
+    } else {
+        out = Open(r->scratch.out, MODE_NEWFILE);
+        if (out)
+            r->scratch.owned_out = TRUE;
+        if (in && out) {
+            r->rc = SystemTags(r->line, SYS_Input, in, SYS_Output, out,
+                               NP_Error, out, NP_CloseError, FALSE, NP_Name, (ULONG)r->name,
+                               NP_Path, copy_path(),
+                               NP_StackSize, 65536, NP_Priority, 0, NP_WindowPtr, -1, TAG_END);
+            if (r->rc == -1)
+                r->err = IoErr();
+            r->capture_ok = TRUE;
+            r->materialise_ok = TRUE;
+        } else
             r->err = IoErr();
-    } else
-        r->err = IoErr();
-    if (in) Close(in);
-    if (out) Close(out);
+        if (out)
+            Close(out);
+    }
+
+    if (in)
+        Close(in);
     if (r->dir)
         CurrentDir(old);
+    /*
+     * R97: do NOT release reservation here. Owner retains it through
+     * send_output transmission/cleanup, or through orphan dispose below.
+     */
     Forbid();
     orphan = r->orphan;
     r->done = TRUE;
     if (!orphan)
         Signal(r->chan, 1UL << r->sig);
     Permit();
-    if (orphan) {  /* the channel has given up on it — delete only what we own */
+    if (orphan) {
         amigent_scratch_dispose(&r->scratch, amiga_delete_path, amiga_delete_path);
         if (r->dir)
             UnLock(r->dir);
+        release_run_reservation(r);
         FreeVec(r);
     }
     Forbid();
@@ -4841,11 +5017,21 @@ static void AMIGENT_SAVEDS runner_main(void)
     Signal(server, 1UL << chan_gone);
 }
 
+/* Release exclusive confined reservation if this run still owns it. */
+static void release_run_reservation(struct run *r)
+{
+    if (!r || !r->confined || !r->reservation_held)
+        return;
+    amigent_bound_release(r);
+    r->reservation_held = FALSE;
+}
+
 /* Drop ownership without deleting foreign objects, then free the run. */
 static void abandon_run(struct run *r)
 {
     if (!r)
         return;
+    release_run_reservation(r);
     amigent_scratch_abandon(&r->scratch);
     if (r->dir)
         UnLock(r->dir);
@@ -4857,6 +5043,7 @@ static void free_run(struct run *r)
 {
     if (!r)
         return;
+    release_run_reservation(r);
     r->cleanup = (UBYTE)amigent_scratch_dispose(&r->scratch, amiga_delete_path,
                                                  amiga_delete_path);
     if (r->dir)
@@ -4879,6 +5066,40 @@ static BOOL send_output(struct link *l, struct run *r)
     ULONG size = 0;
     BOOL alive;
 
+    /* R94/R95: copy failure category before FreeVec(r); never touch r after free. */
+    if (r->confined && (r->capture_uncertain || !r->capture_ok || r->capture_io_fail)) {
+        BOOL uncertain = r->capture_uncertain;
+        BOOL io_fail = r->capture_io_fail;
+        BOOL overflow = r->overflow_tripped;
+
+        if (fh)
+            Close(fh);
+        FreeVec(chunk);
+        amigent_scratch_abandon(&r->scratch);
+        if (r->dir)
+            UnLock(r->dir);
+        release_run_reservation(r);
+        FreeVec(r);
+        if (uncertain)
+            return c_fail(l, 1, "capture uncertain");
+        if (io_fail && !overflow)
+            return c_fail(l, 1, "capture io failure");
+        return c_fail(l, 1, "capture incomplete");
+    }
+    if (r->confined && (!r->materialise_ok || !r->mat_close_ok)) {
+        LONG mat_err = r->capture_err ? r->capture_err : ERROR_DISK_FULL;
+
+        if (fh)
+            Close(fh);
+        FreeVec(chunk);
+        amigent_scratch_abandon(&r->scratch);
+        if (r->dir)
+            UnLock(r->dir);
+        release_run_reservation(r);
+        FreeVec(r);
+        return c_fault(l, mat_err);
+    }
+
     if (r->rc == -1 && r->err)
         err = r->err;
     else if (!fh)
@@ -4886,17 +5107,31 @@ static BOOL send_output(struct link *l, struct run *r)
     else if (!chunk)
         err = ERROR_NO_FREE_STORE;
     else {
+        ULONG expect_len = r->final_store_len;
+
         Seek(fh, 0, OFFSET_END);
         size = Seek(fh, 0, OFFSET_BEGINNING);
-        if (r->confined && r->scratch.max_bytes && size > r->scratch.max_bytes) {
+        if (r->confined &&
+            ((r->scratch.max_bytes && size > r->scratch.max_bytes) || r->overflow_tripped)) {
             Close(fh);
             FreeVec(chunk);
-            /* Oversize: refuse the send; leave the capture for evidence. */
             amigent_scratch_abandon(&r->scratch);
             if (r->dir)
                 UnLock(r->dir);
+            release_run_reservation(r);
             FreeVec(r);
             return c_fail(l, 1, "output limit");
+        }
+        /* Exact persisted length must match authoritative final store before send. */
+        if (r->confined && size != expect_len) {
+            Close(fh);
+            FreeVec(chunk);
+            amigent_scratch_abandon(&r->scratch);
+            if (r->dir)
+                UnLock(r->dir);
+            release_run_reservation(r);
+            FreeVec(r);
+            return c_fail(l, 1, "capture length mismatch");
         }
     }
     if (err) {
@@ -4908,6 +5143,7 @@ static BOOL send_output(struct link *l, struct run *r)
             amigent_scratch_abandon(&r->scratch);
             if (r->dir)
                 UnLock(r->dir);
+            release_run_reservation(r);
             FreeVec(r);
         } else
             free_run(r);
@@ -4935,6 +5171,7 @@ static BOOL send_output(struct link *l, struct run *r)
             amigent_scratch_abandon(&r->scratch);
             if (r->dir)
                 UnLock(r->dir);
+            release_run_reservation(r);
             FreeVec(r);
             return FALSE;
         }
@@ -4944,6 +5181,7 @@ static BOOL send_output(struct link *l, struct run *r)
         alive = l_send(l, &clean, 1, IO_SECONDS);
         if (r->dir)
             UnLock(r->dir);
+        release_run_reservation(r);
         FreeVec(r);
         return alive;
     }
@@ -5000,12 +5238,30 @@ static BOOL c_exec(struct link *l, UBYTE arg, UWORD len, UWORD dir_len, UWORD se
     r->cleanup = AMIGENT_SCRATCH_CLEANUP_UNCERTAIN;
 
     if (arg & 1) {
+        ULONG budget = 0;
+
         r->confined = TRUE;
         r->scratch.max_bytes = max_bytes;
         if (!secs) {
             abandon_run(r);
             return c_fail(l, 1, "exec scratch needs timeout");
         }
+        /* R96/R97: ceiling check, then atomic reserve bound to this run. */
+        r->reservation_held = FALSE;
+        if (!amigent_bound_ceiling_ok(max_bytes)) {
+            abandon_run(r);
+            return c_fail(l, 1, max_bytes == 0 ? "exec capture bound required"
+                                               : "exec capture ceiling refused");
+        }
+        if (!amigent_bound_reserve(max_bytes, &budget, r)) {
+            abandon_run(r);
+            return c_fail(l, 1, amigent_bound_uncertain_live
+                                    ? "exec capture uncertain gate"
+                                    : (!amigent_bound_can_admit_new()
+                                           ? "exec capture busy"
+                                           : "exec capture budget refused"));
+        }
+        r->reservation_held = TRUE;
         if (!amigent_scratch_path_ok(scratch_path, parent, sizeof(parent), leaf, sizeof(leaf))) {
             abandon_run(r);
             return c_fail(l, 1, "exec scratch path refused");
@@ -5040,7 +5296,7 @@ static BOOL c_exec(struct link *l, UBYTE arg, UWORD len, UWORD dir_len, UWORD se
         fh = Open(r->scratch.out, MODE_NEWFILE);
         if (!fh) {
             left = IoErr();
-            free_run(r);  /* deletes the directory we just created */
+            free_run(r);  /* deletes the directory we just created + releases */
             return c_fault(l, left ? left : ERROR_NO_FREE_STORE);
         }
         Close(fh);
@@ -5056,6 +5312,7 @@ static BOOL c_exec(struct link *l, UBYTE arg, UWORD len, UWORD dir_len, UWORD se
         /* owned_out set in runner after MODE_NEWFILE succeeds */
     }
     if ((r->sig = AllocSignal(-1)) < 0) {
+        if (r->confined)
         free_run(r);
         return c_fault(l, ERROR_NO_FREE_STORE);
     }
@@ -5063,12 +5320,13 @@ static BOOL c_exec(struct link *l, UBYTE arg, UWORD len, UWORD dir_len, UWORD se
     children++;
     Permit();
     proc = CreateNewProcTags(NP_Entry, (ULONG)runner_main, NP_Name, (ULONG)"amigentd runner",
-                             NP_StackSize, 8192, NP_Priority, 0, NP_WindowPtr, -1, TAG_END);
+                             NP_StackSize, AMIGENT_BOUND_RUNNER_STACK, NP_Priority, 0, NP_WindowPtr, -1, TAG_END);
     if (!proc) {
         Forbid();
         children--;
         Permit();
         FreeSignal(r->sig);
+        if (r->confined)
         free_run(r);
         return c_fault(l, ERROR_NO_FREE_STORE);
     }
@@ -5086,24 +5344,34 @@ static BOOL c_exec(struct link *l, UBYTE arg, UWORD len, UWORD dir_len, UWORD se
             break;
         }
     }
-    Forbid();
-    if (!r->done) {
+    {
+        BYTE sig;
+        char name_copy[32];
+        BOOL orphaned = FALSE;
+        BOOL done;
+
         /*
-         * Orphan handover: channel gives up ownership of `r`. The runner still
-         * owns lifetime and, when it finishes, disposes only owned_* artefacts
-         * then FreeVec(r). Channel must not touch `r` after this point.
+         * R95: copy channel-owned values, complete orphan handover under Forbid,
+         * then never access r after Permit when orphaned.
          */
-        r->orphan = TRUE;
-        if ((shell = FindTask(r->name)))
-            Signal(shell, SIGBREAKF_CTRL_C);
+        Forbid();
+        done = r->done;
+        sig = r->sig;
+        strcpy(name_copy, r->name);
+        if (!done) {
+            r->orphan = TRUE;
+            orphaned = TRUE;
+            if ((shell = FindTask(name_copy)))
+                Signal(shell, SIGBREAKF_CTRL_C); /* preserve interruption */
+        }
+        Permit();
+        FreeSignal(sig);
+        if (orphaned)
+            return quitting ? FALSE : c_fail(l, 2, "timeout");
+        /* Still own r — send_output frees it. */
+        alive = send_output(l, r);
+        return alive;
     }
-    Permit();
-    FreeSignal(r->sig);
-    if (r->orphan)
-        return quitting ? FALSE : c_fail(l, 2, "timeout");
-    /* send_output frees r (cleanup trailing byte after a successful confined body). */
-    alive = send_output(l, r);
-    return alive;
 }
 
 /* ---- deflate (RFC 1951) ------------------------------------------------- */

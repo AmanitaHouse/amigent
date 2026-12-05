@@ -64,10 +64,11 @@ _seq = 0
 _token = f"{os.getpid():x}"
 
 CREQ3_NOTE = (
-    "C-REQ-3 incomplete: SystemTags capture can grow for the whole command "
-    "duration; timeouts and size checks are not hard runtime storage limits. "
-    "Do not admit confined EXEC as resource-safe testing execution until a "
-    "genuinely bounded capture mechanism exists."
+    "C-REQ-3 incomplete: draft confined EXEC now has a bounded Write-ceiling "
+    "capture path on the spike branch, but resource-safe admission stays closed "
+    "until daemon integration review, ApolloOS R10 verification, and explicit "
+    "acceptance. Do not treat bounded capture alone as arbitrary-command "
+    "resource safety; resource_safe_ready() remains false."
 )
 
 

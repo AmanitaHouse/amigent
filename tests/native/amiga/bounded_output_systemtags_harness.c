@@ -1,5 +1,6 @@
 /*
- * R92/R93 standalone harness — uses reusable bounded_output_capture.h.
+ * R94/R95/R96 harness — reusable bounded_output_capture.h.
+ * Capture state is AllocVec-owned (not stack). Finalize before materialise.
  * Not production amigentd. resource_safe_ready stays false.
  */
 #include <proto/exec.h>
@@ -15,6 +16,7 @@
 #define ORACLE_CMD "C:Echo ATEST_ORACLE_OK"
 #define ORACLE_OUT "ATEST_ORACLE_OK"
 #define WRITER_CMD "bounded_flood_writer"
+#define MAT_PATH "DH1:Harness/harness-mat-out"
 
 struct case_metrics {
     const char *name;
@@ -27,15 +29,20 @@ struct case_metrics {
     LONG flush_pkts;
     ULONG captured_len;
     UBYTE captured[160];
+    ULONG mat_len;
+    UBYTE mat[160];
     BOOL shutdown_acked;
     BOOL close_ok;
     BOOL flush_ok;
+    BOOL capture_complete;
+    BOOL materialise_ok;
     BOOL setup_ok;
     ULONG alloc_store;
     ULONG alloc_dos_buf;
     ULONG alloc_handler_stack;
     ULONG alloc_process_band;
     ULONG alloc_fh_band;
+    ULONG budget;
 };
 
 static int g_failures;
@@ -70,26 +77,36 @@ static BOOL stdout_equals_oracle(const UBYTE *p, ULONG n)
 static void print_metrics(const struct case_metrics *m)
 {
     Printf((CONST_STRPTR) "  case=%s rc=%ld written=%lu rejected=%lu tripped=%ld "
-                           "writes=%ld ends=%ld flush=%ld cap=%lu close=%ld flushok=%ld "
-                           "shut=%ld store=%lu dosbuf=%lu stack=%lu proc=%lu fh=%lu\n",
+                           "writes=%ld ends=%ld flush=%ld cap=%lu mat=%lu "
+                           "close=%ld flushok=%ld shut=%ld complete=%ld matok=%ld "
+                           "store=%lu dosbuf=%lu stack=%lu proc=%lu fh=%lu budget=%lu\n",
            (ULONG)m->name, m->rc, m->written, m->rejected, (LONG)m->tripped,
-           m->write_pkts, m->end_pkts, m->flush_pkts, m->captured_len,
+           m->write_pkts, m->end_pkts, m->flush_pkts, m->captured_len, m->mat_len,
            (LONG)m->close_ok, (LONG)m->flush_ok, (LONG)m->shutdown_acked,
+           (LONG)m->capture_complete, (LONG)m->materialise_ok,
            m->alloc_store, m->alloc_dos_buf, m->alloc_handler_stack,
-           m->alloc_process_band, m->alloc_fh_band);
+           m->alloc_process_band, m->alloc_fh_band, m->budget);
 }
 
-static void fill_metrics_from_cap(struct case_metrics *m, struct amigent_bounded_capture *c)
+static void fill_final_metrics(struct case_metrics *m, struct amigent_bounded_capture *c)
 {
-    m->written = c->sink.written;
-    m->rejected = c->rejected_bytes;
-    m->tripped = c->sink.tripped;
+    /* R94: prefer authoritative post-flush finals. */
+    m->written = c->final_written;
+    m->rejected = c->final_rejected;
+    m->tripped = c->final_tripped;
     m->write_pkts = c->write_pkts;
     m->end_pkts = c->end_pkts;
     m->flush_pkts = c->flush_pkts;
-    m->captured_len = c->store_len < sizeof(m->captured) ? c->store_len : sizeof(m->captured);
-    if (m->captured_len)
+    m->captured_len = c->final_store_len < sizeof(m->captured)
+                          ? c->final_store_len
+                          : sizeof(m->captured);
+    if (m->captured_len && c->store)
         CopyMem(c->store, m->captured, m->captured_len);
+    m->shutdown_acked = c->shutdown_acked;
+    m->close_ok = c->close_ok;
+    m->flush_ok = c->flush_ok;
+    m->capture_complete = c->capture_complete;
+    m->materialise_ok = c->materialise_ok;
     m->alloc_store = c->overhead_store;
     m->alloc_dos_buf = c->overhead_dos_buf;
     m->alloc_handler_stack = c->overhead_handler_stack;
@@ -97,45 +114,109 @@ static void fill_metrics_from_cap(struct case_metrics *m, struct amigent_bounded
     m->alloc_fh_band = c->overhead_fh_band;
 }
 
-static BOOL close_session(struct amigent_bounded_capture *c, struct case_metrics *m)
+static BOOL read_mat_file(struct case_metrics *m)
 {
-    /* Snapshot while store live, before close frees it. */
-    if (m)
-        fill_metrics_from_cap(m, c);
-    if (!amigent_bounded_capture_close(c)) {
+    BPTR fh;
+    LONG n;
+
+    m->mat_len = 0;
+    fh = Open((CONST_STRPTR)MAT_PATH, MODE_OLDFILE);
+    if (!fh)
+        return FALSE;
+    n = Read(fh, m->mat, (LONG)sizeof(m->mat));
+    Close(fh);
+    if (n < 0)
+        return FALSE;
+    m->mat_len = (ULONG)n;
+    return TRUE;
+}
+
+/*
+ * finalize → optional materialise → release.
+ * Capture struct itself is heap-owned; release does not FreeVec it.
+ */
+static BOOL finalize_session(struct amigent_bounded_capture *c, struct case_metrics *m,
+                             BOOL do_materialise)
+{
+    if (!amigent_bounded_capture_finalize(c)) {
         if (m) {
+            fill_final_metrics(m, c);
             m->shutdown_acked = FALSE;
-            m->close_ok = c->close_ok;
-            m->flush_ok = c->flush_ok;
+            m->capture_complete = FALSE;
         }
-        fail((CONST_STRPTR) "handler shutdown unacked; refusing unsafe free");
+        fail((CONST_STRPTR) "finalize/shutdown unacked; retaining capture state");
         return FALSE;
     }
-    if (m) {
-        m->shutdown_acked = TRUE;
-        m->close_ok = c->close_ok;
-        m->flush_ok = c->flush_ok;
+    if (m)
+        fill_final_metrics(m, c);
+    if (do_materialise) {
+        BPTR mf = Open((CONST_STRPTR)MAT_PATH, MODE_NEWFILE);
+        if (!mf) {
+            fail((CONST_STRPTR) "materialise open");
+            amigent_bounded_capture_release(c);
+            return FALSE;
+        }
+        if (!amigent_bounded_capture_materialise(c, mf)) {
+            Close(mf);
+            if (m)
+                m->materialise_ok = FALSE;
+            fail((CONST_STRPTR) "materialise write");
+            amigent_bounded_capture_release(c);
+            return FALSE;
+        }
+        Close(mf);
+        if (m) {
+            m->materialise_ok = TRUE;
+            expect(read_mat_file(m), (CONST_STRPTR) "read materialised file");
+            expect(m->mat_len == m->captured_len, (CONST_STRPTR) "mat len == final store");
+            if (m->mat_len)
+                expect(memcmp(m->mat, m->captured, m->mat_len) == 0,
+                       (CONST_STRPTR) "exact materialised bytes");
+        }
     }
+    amigent_bounded_capture_release(c);
     return TRUE;
+}
+
+static struct amigent_bounded_capture *alloc_cap(void)
+{
+    return (struct amigent_bounded_capture *)AllocVec(
+        sizeof(struct amigent_bounded_capture), MEMF_PUBLIC | MEMF_CLEAR);
+}
+
+static void free_cap(struct amigent_bounded_capture *c)
+{
+    if (c && !c->uncertain)
+        FreeVec(c);
+    /* Uncertain: retain full capture state (R95/R96). */
 }
 
 static void case_alloc_accounting(void)
 {
-    ULONG o = AMIGENT_BOUND_HANDLER_STACK + AMIGENT_BOUND_PROCESS_BAND +
-              AMIGENT_BOUND_FH_BAND + 160UL + AMIGENT_BOUND_DEFAULT_DOS_BUF;
+    ULONG budget;
+    ULONG echo_reserve;
 
     Printf((CONST_STRPTR) "CASE alloc_accounting\n");
-    Printf((CONST_STRPTR) "  store_cap=160 dos_buf=%lu handler_stack=%lu "
-                          "process_band=%lu fh_band=%lu total_band=%lu\n",
-           AMIGENT_BOUND_DEFAULT_DOS_BUF, AMIGENT_BOUND_HANDLER_STACK,
-           AMIGENT_BOUND_PROCESS_BAND, AMIGENT_BOUND_FH_BAND, o);
+    expect(amigent_bound_admit(CEILING, &budget), (CONST_STRPTR) "admit ceiling");
+    expect(!amigent_bound_admit(0, NULL), (CONST_STRPTR) "refuse zero ceiling");
+    echo_reserve = amigent_bound_echo_reserve();
+    Printf((CONST_STRPTR) "  ceiling=%lu budget=%lu echo_reserve=%lu "
+                          "handler_stack=%lu runner_stack=%lu cmd_stack=%lu\n",
+           CEILING, budget, echo_reserve, AMIGENT_BOUND_HANDLER_STACK,
+           AMIGENT_BOUND_RUNNER_STACK, AMIGENT_BOUND_CMD_STACK);
     expect(AMIGENT_BOUND_HANDLER_STACK == 4096, (CONST_STRPTR) "handler stack 4096");
-    expect(o < 8192, (CONST_STRPTR) "capture alloc band modest");
+    expect(budget == amigent_bound_budget_bytes(CEILING), (CONST_STRPTR) "budget formula");
+    expect(echo_reserve > amigent_bound_budget_bytes(AMIGENT_BOUND_ECHO_CAPTURE),
+           (CONST_STRPTR) "echo reserve includes margin");
+    /* Simultaneous: 2*ceiling store+scratch + stacks + bands + protocol. */
+    expect(budget >= (CEILING + CEILING + AMIGENT_BOUND_HANDLER_STACK +
+                      AMIGENT_BOUND_RUNNER_STACK + AMIGENT_BOUND_CMD_STACK),
+           (CONST_STRPTR) "budget covers twin capture + stacks");
 }
 
 static void case_dos_exact_and_span(void)
 {
-    struct amigent_bounded_capture cap;
+    struct amigent_bounded_capture *cap;
     struct case_metrics m;
     BPTR out;
     UBYTE block[40];
@@ -144,9 +225,15 @@ static void case_dos_exact_and_span(void)
     memset(&m, 0, sizeof m);
     m.name = "dos_exact_span";
     Printf((CONST_STRPTR) "CASE dos_exact_span\n");
-    out = amigent_bounded_capture_open(&cap, 32, 32, FALSE);
+    cap = alloc_cap();
+    if (!cap) {
+        fail((CONST_STRPTR) "AllocVec capture");
+        return;
+    }
+    out = amigent_bounded_capture_open(cap, 32, 32, FALSE);
     if (!out) {
         fail((CONST_STRPTR) "setup open_bound");
+        free_cap(cap);
         return;
     }
     m.setup_ok = TRUE;
@@ -156,72 +243,112 @@ static void case_dos_exact_and_span(void)
     w = Write(out, block, 1);
     expect(w < 0, (CONST_STRPTR) "one-past Write rejected");
     expect(IoErr() == ERROR_DISK_FULL, (CONST_STRPTR) "IoErr disk full");
-    if (!close_session(&cap, &m))
+    if (!finalize_session(cap, &m, TRUE)) {
+        free_cap(cap);
         return;
+    }
+    expect(m.written == 32, (CONST_STRPTR) "final_written==32");
+    expect(m.tripped, (CONST_STRPTR) "final_tripped after one-past");
+    expect(m.capture_complete, (CONST_STRPTR) "capture_complete");
     print_metrics(&m);
+    free_cap(cap);
 
     memset(&m, 0, sizeof m);
     m.name = "dos_span";
-    out = amigent_bounded_capture_open(&cap, 10, 10, FALSE);
+    cap = alloc_cap();
+    if (!cap) {
+        fail((CONST_STRPTR) "AllocVec span");
+        return;
+    }
+    out = amigent_bounded_capture_open(cap, 10, 10, FALSE);
     if (!out) {
         fail((CONST_STRPTR) "setup span");
+        free_cap(cap);
         return;
     }
     w = Write(out, block, 6);
     expect(w == 6, (CONST_STRPTR) "prefix Write");
     w = Write(out, block, 5);
     expect(w < 0, (CONST_STRPTR) "spanning Write wholly rejected");
-    expect(cap.sink.written == 6, (CONST_STRPTR) "no partial accept");
-    close_session(&cap, &m);
+    expect(cap->sink.written == 6, (CONST_STRPTR) "no partial accept");
+    finalize_session(cap, &m, TRUE);
+    expect(m.written == 6, (CONST_STRPTR) "final_written==6");
     print_metrics(&m);
+    free_cap(cap);
 }
 
 static void case_echo_oracle(void)
 {
-    struct amigent_bounded_capture cap;
+    struct amigent_bounded_capture *cap;
     struct case_metrics m;
     BPTR out, nil;
     LONG rc;
+    ULONG budget = 0;
 
     memset(&m, 0, sizeof m);
     m.name = "echo_oracle";
     Printf((CONST_STRPTR) "CASE echo_oracle\n");
+    expect(amigent_bound_admit(CEILING, &budget), (CONST_STRPTR) "echo admit");
+    m.budget = budget;
     nil = Open((CONST_STRPTR) "NIL:", MODE_OLDFILE);
     if (!nil) {
         fail((CONST_STRPTR) "NIL: unavailable — aborting oracle case");
         return;
     }
-    out = amigent_bounded_capture_open(&cap, CEILING, CEILING, FALSE);
+    cap = alloc_cap();
+    if (!cap) {
+        Close(nil);
+        fail((CONST_STRPTR) "AllocVec echo");
+        return;
+    }
+    out = amigent_bounded_capture_open(cap, CEILING, CEILING, FALSE);
     if (!out) {
         Close(nil);
+        free_cap(cap);
         fail((CONST_STRPTR) "setup echo");
         return;
     }
     m.setup_ok = TRUE;
-    /* External C:Echo — Shell-internal Echo does not hit custom SYS_Output. */
-    rc = SystemTags((CONST_STRPTR)ORACLE_CMD,
-                    SYS_Input, nil,
-                    SYS_Output, out,
-                    NP_CloseOutput, FALSE,
-                    NP_Name, (ULONG) "h-echo",
-                    NP_StackSize, 8192,
-                    NP_WindowPtr, -1,
-                    TAG_END);
+    /* External C:Echo — Shell-internal Echo does not hit custom SYS_Output.
+     * Error stream opened separately; NP_Error tags are not assumed filtered. */
+    {
+        BPTR errfh = Open((CONST_STRPTR) "NIL:", MODE_NEWFILE);
+        expect(errfh != (BPTR)0, (CONST_STRPTR) "err NIL: open (actual semantics)");
+        if (errfh)
+            cap->err_stream_ok = TRUE;
+        rc = SystemTags((CONST_STRPTR)ORACLE_CMD,
+                        SYS_Input, nil,
+                        SYS_Output, out,
+                        NP_CloseOutput, FALSE,
+                        NP_Error, errfh, NP_CloseError, FALSE,
+                        NP_Name, (ULONG) "h-echo",
+                        NP_StackSize, AMIGENT_BOUND_CMD_STACK,
+                        NP_WindowPtr, -1,
+                        TAG_END);
+        if (errfh)
+            Close(errfh);
+    }
     m.rc = rc;
     Close(nil);
-    if (!close_session(&cap, &m))
+    if (!finalize_session(cap, &m, TRUE)) {
+        free_cap(cap);
         return;
+    }
     expect(m.rc == 0, (CONST_STRPTR) "Echo rc==0");
-    expect(!m.tripped, (CONST_STRPTR) "Echo no overflow");
+    expect(!m.tripped, (CONST_STRPTR) "Echo no overflow (final)");
     expect(m.write_pkts > 0 || m.captured_len > 0, (CONST_STRPTR) "writes reached sink");
     expect(stdout_equals_oracle(m.captured, m.captured_len),
-           (CONST_STRPTR) "exact Echo stdout");
+           (CONST_STRPTR) "exact Echo stdout final");
+    expect(stdout_equals_oracle(m.mat, m.mat_len),
+           (CONST_STRPTR) "exact Echo materialised");
+    expect(m.capture_complete && m.materialise_ok, (CONST_STRPTR) "complete+mat ok");
     print_metrics(&m);
+    free_cap(cap);
 }
 
 static void case_systemtags_flood_writer(void)
 {
-    struct amigent_bounded_capture cap;
+    struct amigent_bounded_capture *cap;
     struct case_metrics m;
     BPTR out, nil;
     LONG rc, sticky;
@@ -234,9 +361,16 @@ static void case_systemtags_flood_writer(void)
         fail((CONST_STRPTR) "NIL: unavailable — aborting flood case");
         return;
     }
-    out = amigent_bounded_capture_open(&cap, CEILING, CEILING, FALSE);
+    cap = alloc_cap();
+    if (!cap) {
+        Close(nil);
+        fail((CONST_STRPTR) "AllocVec flood");
+        return;
+    }
+    out = amigent_bounded_capture_open(cap, CEILING, CEILING, FALSE);
     if (!out) {
         Close(nil);
+        free_cap(cap);
         fail((CONST_STRPTR) "setup flood");
         return;
     }
@@ -246,26 +380,32 @@ static void case_systemtags_flood_writer(void)
                     SYS_Output, out,
                     NP_CloseOutput, FALSE,
                     NP_Name, (ULONG) "h-flood",
-                    NP_StackSize, 8192,
+                    NP_StackSize, AMIGENT_BOUND_CMD_STACK,
                     NP_WindowPtr, -1,
                     TAG_END);
     m.rc = rc;
     sticky = Write(out, (APTR) "Z", 1);
     expect(sticky < 0, (CONST_STRPTR) "sticky Write fails after flood");
-    expect(cap.sink.tripped, (CONST_STRPTR) "overflow sticky");
+    expect(cap->sink.tripped, (CONST_STRPTR) "overflow sticky live");
     Close(nil);
-    if (!close_session(&cap, &m))
+    if (!finalize_session(cap, &m, TRUE)) {
+        free_cap(cap);
         return;
-    expect(m.tripped, (CONST_STRPTR) "flood tripped ceiling");
-    expect(m.written <= CEILING, (CONST_STRPTR) "written within ceiling");
-    expect(m.captured_len <= CEILING, (CONST_STRPTR) "captured within ceiling");
-    Printf((CONST_STRPTR) "  flood_writer rc=%ld (Write-fail != termination)\n", m.rc);
+    }
+    expect(m.tripped, (CONST_STRPTR) "flood final_tripped");
+    expect(m.written <= CEILING, (CONST_STRPTR) "final_written within ceiling");
+    expect(m.captured_len <= CEILING, (CONST_STRPTR) "final store within ceiling");
+    expect(m.mat_len == m.captured_len, (CONST_STRPTR) "flood mat==final");
+    /* Sticky overflow independent of command rc. */
+    Printf((CONST_STRPTR) "  flood_writer rc=%ld tripped=%ld (rc independent)\n",
+           m.rc, (LONG)m.tripped);
     print_metrics(&m);
+    free_cap(cap);
 }
 
 static void case_buffered_flush(void)
 {
-    struct amigent_bounded_capture cap;
+    struct amigent_bounded_capture *cap;
     struct case_metrics m;
     BPTR out;
     UBYTE block[20];
@@ -274,9 +414,15 @@ static void case_buffered_flush(void)
     memset(&m, 0, sizeof m);
     m.name = "buffered_flush";
     Printf((CONST_STRPTR) "CASE buffered_flush\n");
-    out = amigent_bounded_capture_open(&cap, 24, 24, TRUE);
+    cap = alloc_cap();
+    if (!cap) {
+        fail((CONST_STRPTR) "AllocVec buffered");
+        return;
+    }
+    out = amigent_bounded_capture_open(cap, 24, 24, TRUE);
     if (!out) {
         fail((CONST_STRPTR) "setup buffered");
+        free_cap(cap);
         return;
     }
     m.setup_ok = TRUE;
@@ -285,11 +431,14 @@ static void case_buffered_flush(void)
     expect(w == 20 || w > 0, (CONST_STRPTR) "buffered Write progressed");
     w = Write(out, block, 20);
     (void)w;
-    if (!close_session(&cap, &m))
+    if (!finalize_session(cap, &m, TRUE)) {
+        free_cap(cap);
         return;
-    expect(m.written <= 24, (CONST_STRPTR) "buffered path respects ceiling");
-    /* flush_ok is actual Flush result, not inferred from !tripped */
+    }
+    expect(m.written <= 24, (CONST_STRPTR) "buffered final respects ceiling");
+    expect(m.flush_ok || m.tripped, (CONST_STRPTR) "flush recorded honestly");
     print_metrics(&m);
+    free_cap(cap);
 }
 
 int main(void)
@@ -303,7 +452,7 @@ int main(void)
     DosBase = base;
     ((struct Process *)FindTask(NULL))->pr_WindowPtr = (APTR)-1L;
 
-    Printf((CONST_STRPTR) "bounded_output_systemtags_harness R92/R93 ceiling=%lu\n",
+    Printf((CONST_STRPTR) "bounded_output_systemtags_harness R94/R95/R96 ceiling=%lu\n",
            CEILING);
     Printf((CONST_STRPTR) "dos.library version=%ld revision=%ld\n",
            (LONG)DosBase->lib_Version, (LONG)DosBase->lib_Revision);

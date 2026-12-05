@@ -1,20 +1,9 @@
 /*
  * Reusable bounded SystemTags capture session (C-REQ-3 option D).
+ * R94/R95/R96: finalize-before-materialise; shutdown ack ends shared ownership;
+ * positive finite budget; uncertain sessions retained and admission-gated.
  *
- * Per-session ownership: no harness globals. Handler Wait(SIGBREAKF_CTRL_F)
- * then reads tc_UserData. Parent frees shared resources only after positive
- * shutdown acknowledgement. Uncertain shutdown => mark unusable; do not free
- * buffers the handler may still touch; do not reuse the session.
- *
- * FileHandle: fh_Buf is BPTR; fh_Pos/fh_End are offsets (-1 = unbuffered).
- * Close() deallocates the FileHandle — snapshot before Close; never touch
- * after Close; never FreeDosObject the FH.
- *
- * Overhead accounting (bytes):
- *   store_cap + dos_buf + HANDLER_STACK (4096) + PROCESS_BAND + FH_BAND
- *
- * Included by amigentd.c (classic m68k and Apollo -nostdlib) and the
- * standalone harness. resource_safe_ready() stays false until C-REQ-3 closes.
+ * resource_safe_ready() stays false. Bounded capture != arbitrary-command safety.
  */
 #ifndef AMIGENT_BOUNDED_OUTPUT_CAPTURE_H
 #define AMIGENT_BOUNDED_OUTPUT_CAPTURE_H
@@ -44,21 +33,32 @@
 #define ERROR_OBJECT_WRONG_TYPE 212
 #endif
 
-#define AMIGENT_BOUND_HANDLER_STACK 4096UL
-#define AMIGENT_BOUND_PROCESS_BAND  512UL  /* Process/MsgPort fixed band */
-#define AMIGENT_BOUND_FH_BAND       128UL  /* DosObject FileHandle band */
+#define AMIGENT_BOUND_HANDLER_STACK   4096UL
+#define AMIGENT_BOUND_RUNNER_STACK    8192UL
+#define AMIGENT_BOUND_CMD_STACK       65536UL
+#define AMIGENT_BOUND_PROCESS_BAND    512UL
+#define AMIGENT_BOUND_FH_BAND         128UL
 #define AMIGENT_BOUND_DEFAULT_DOS_BUF 32UL
+#define AMIGENT_BOUND_PROTOCOL_BAND   8192UL
+#define AMIGENT_BOUND_ECHO_CAPTURE    32UL  /* ATEST_ORACLE_OK + trailing EOL */
+#define AMIGENT_BOUND_UNCERTAIN_MAX   2UL
+#define AMIGENT_BOUND_SAFETY_MARGIN   65536UL
+
+/* Live uncertain sessions (buffers retained). Caps repeated leak accumulation. */
+static volatile ULONG amigent_bound_uncertain_live;
 
 struct amigent_bounded_capture {
     struct Task *parent;
     BYTE parent_sig;
-    struct MsgPort *port;          /* handler-owned */
+    struct MsgPort *port;
     struct Process *handler;
     volatile BOOL ready;
     volatile BOOL die;
     volatile BOOL dead;
-    BOOL uncertain;                /* shutdown unacked — do not free/reuse */
-    BOOL usable;                   /* FALSE after uncertain or completed free */
+    BOOL uncertain;
+    BOOL usable;
+    BOOL capture_complete;     /* finalize succeeded; store holds final bytes */
+    BOOL materialise_ok;
 
     struct amigent_bounded_sink sink;
     UBYTE *store;
@@ -68,13 +68,19 @@ struct amigent_bounded_capture {
     ULONG dos_buf_size;
     BOOL with_dos_buffer;
 
-    BPTR fh;                       /* valid only until close */
+    BPTR fh;
     BOOL fh_live;
 
-    BOOL flush_ok;                 /* actual Flush outcome */
-    BOOL close_ok;                 /* actual Close outcome */
+    BOOL flush_ok;
+    BOOL close_ok;
     BOOL shutdown_acked;
+    BOOL err_stream_ok;        /* NIL: (or err FH) opened successfully */
 
+    /* Authoritative post-flush evidence (set in finalize, before materialise). */
+    ULONG final_written;
+    ULONG final_rejected;
+    BOOL final_tripped;
+    ULONG final_store_len;
     LONG write_pkts;
     LONG end_pkts;
     LONG flush_pkts;
@@ -88,10 +94,44 @@ struct amigent_bounded_capture {
     ULONG overhead_fh_band;
 };
 
+static ULONG amigent_bound_budget_bytes(ULONG ceiling)
+{
+    ULONG store = ceiling ? ceiling : 0;
+    return store + store /* scratch materialisation twin */ +
+           AMIGENT_BOUND_HANDLER_STACK + AMIGENT_BOUND_RUNNER_STACK +
+           AMIGENT_BOUND_CMD_STACK + AMIGENT_BOUND_PROCESS_BAND +
+           AMIGENT_BOUND_FH_BAND + AMIGENT_BOUND_DEFAULT_DOS_BUF +
+           AMIGENT_BOUND_PROTOCOL_BAND;
+}
+
+static ULONG amigent_bound_echo_reserve(void)
+{
+    return amigent_bound_budget_bytes(AMIGENT_BOUND_ECHO_CAPTURE) +
+           AMIGENT_BOUND_SAFETY_MARGIN;
+}
+
+/* Positive finite ceiling + simultaneous budget + uncertain gate + free mem. */
+static BOOL amigent_bound_admit(ULONG ceiling, ULONG *budget_out)
+{
+    ULONG budget;
+    ULONG free_mem;
+
+    if (ceiling == 0)
+        return FALSE;
+    if (amigent_bound_uncertain_live >= AMIGENT_BOUND_UNCERTAIN_MAX)
+        return FALSE;
+    budget = amigent_bound_budget_bytes(ceiling);
+    if (budget_out)
+        *budget_out = budget;
+    free_mem = AvailMem(MEMF_LARGEST);
+    if (free_mem < budget + AMIGENT_BOUND_SAFETY_MARGIN)
+        return FALSE;
+    return TRUE;
+}
+
 static void amigent_bound_reply(struct DosPacket *dp, LONG res1, LONG res2)
 {
     struct Message *mn = dp->dp_Link;
-
     dp->dp_Res1 = res1;
     dp->dp_Res2 = res2;
     mn->mn_Node.ln_Name = (char *)dp;
@@ -163,9 +203,8 @@ static void AMIGENT_SAVEDS amigent_bound_handler_entry(void)
 
     Wait(SIGBREAKF_CTRL_F);
     c = (struct amigent_bounded_capture *)FindTask(NULL)->tc_UserData;
-    if (!c) {
+    if (!c)
         return;
-    }
 
     port = CreateMsgPort();
     if (!port) {
@@ -188,7 +227,6 @@ static void AMIGENT_SAVEDS amigent_bound_handler_entry(void)
         for (;;) {
             struct Message *msg = GetMsg(port);
             struct DosPacket *dp;
-
             if (!msg)
                 break;
             dp = (struct DosPacket *)msg->mn_Node.ln_Name;
@@ -196,18 +234,15 @@ static void AMIGENT_SAVEDS amigent_bound_handler_entry(void)
                 amigent_bound_handle_packet(c, dp);
         }
     }
-
     for (;;) {
         struct Message *msg = GetMsg(port);
         struct DosPacket *dp;
-
         if (!msg)
             break;
         dp = (struct DosPacket *)msg->mn_Node.ln_Name;
         if (dp)
             amigent_bound_reply(dp, DOSFALSE, ERROR_ACTION_NOT_KNOWN);
     }
-
     DeleteMsgPort(port);
     c->port = NULL;
     c->dead = TRUE;
@@ -218,7 +253,6 @@ static void AMIGENT_SAVEDS amigent_bound_handler_entry(void)
 static BOOL amigent_bound_wait_flag(volatile BOOL *flag, ULONG timeout_ticks)
 {
     ULONG i;
-
     for (i = 0; i < timeout_ticks; i++) {
         if (*flag)
             return TRUE;
@@ -233,7 +267,6 @@ static void amigent_bound_clear(struct amigent_bounded_capture *c)
 {
     ULONG i;
     UBYTE *p;
-
     if (!c)
         return;
     p = (UBYTE *)c;
@@ -246,20 +279,26 @@ static void amigent_bound_mark_uncertain(struct amigent_bounded_capture *c)
 {
     if (!c)
         return;
+    if (!c->uncertain)
+        amigent_bound_uncertain_live++;
     c->uncertain = TRUE;
     c->usable = FALSE;
+    c->capture_complete = FALSE;
     c->shutdown_acked = FALSE;
-    /* Leave store/dos_buf/handler uncleared — may still be referenced. */
+    /* Retain store/dos_buf/handler — full capture state, not buffers alone. */
 }
 
-/*
- * Start a capture session. On success returns a BPTR FileHandle owned by the
- * caller until amigent_bounded_capture_close(). store_cap must be >= ceiling
- * (accepted bytes are retained for evidence / scratch materialisation).
- *
- * Startup failures that leave a live handler without ack do NOT free shared
- * buffers; the session is marked uncertain/unusable.
- */
+static void amigent_bound_signal_die(struct amigent_bounded_capture *c)
+{
+    if (!c || !c->handler || c->dead)
+        return; /* already exited — do not signal stale pointer */
+    c->die = TRUE;
+    if (c->port)
+        Signal(&c->handler->pr_Task, 1UL << c->port->mp_SigBit);
+    else
+        Signal(&c->handler->pr_Task, SIGBREAKF_CTRL_C);
+}
+
 static BPTR amigent_bounded_capture_open(struct amigent_bounded_capture *c,
                                          ULONG ceiling, ULONG store_cap,
                                          BOOL with_dos_buffer)
@@ -267,8 +306,9 @@ static BPTR amigent_bounded_capture_open(struct amigent_bounded_capture *c,
     struct FileHandle *fh;
     UBYTE *store = NULL;
     UBYTE *dosbuf = NULL;
+    ULONG budget;
 
-    if (!c || store_cap < ceiling)
+    if (!c || store_cap < ceiling || !amigent_bound_admit(ceiling, &budget))
         return (BPTR)0;
 
     amigent_bound_clear(c);
@@ -317,24 +357,18 @@ static BPTR amigent_bounded_capture_open(struct amigent_bounded_capture *c,
     Signal(&c->handler->pr_Task, SIGBREAKF_CTRL_F);
 
     if (!amigent_bound_wait_flag(&c->ready, 250) || !c->port) {
-        c->die = TRUE;
-        if (c->port)
-            Signal(&c->handler->pr_Task, 1UL << c->port->mp_SigBit);
-        else
-            Signal(&c->handler->pr_Task, SIGBREAKF_CTRL_C);
-        if (!amigent_bound_wait_flag(&c->dead, 250)) {
+        amigent_bound_signal_die(c);
+        if (!c->dead && !amigent_bound_wait_flag(&c->dead, 250)) {
             amigent_bound_mark_uncertain(c);
             return (BPTR)0;
         }
-        /* Handler dead — safe to free below. */
         goto fail_after_dead;
     }
 
     fh = AllocDosObject(DOS_FILEHANDLE, NULL);
     if (!fh) {
-        c->die = TRUE;
-        Signal(&c->handler->pr_Task, 1UL << c->port->mp_SigBit);
-        if (!amigent_bound_wait_flag(&c->dead, 250)) {
+        amigent_bound_signal_die(c);
+        if (!c->dead && !amigent_bound_wait_flag(&c->dead, 250)) {
             amigent_bound_mark_uncertain(c);
             return (BPTR)0;
         }
@@ -380,57 +414,86 @@ fail_sig_only:
 }
 
 /*
- * Flush (if buffered), snapshot sink/store, Close FH, require shutdown ack,
- * then free parent-owned buffers. Returns FALSE on uncertain shutdown (buffers
- * retained) or if session already unusable. Does not access FH after Close.
- *
- * flush_ok/close_ok record actual outcomes — never inferred from !tripped.
+ * R94: Flush/Close + shutdown ack; retain final store/sink evidence.
+ * Does NOT free store. Does NOT materialise. Call materialise next, then release.
  */
-static BOOL amigent_bounded_capture_close(struct amigent_bounded_capture *c)
+static BOOL amigent_bounded_capture_finalize(struct amigent_bounded_capture *c)
 {
     LONG flush_rc;
     BOOL close_rc;
     BOOL acked;
 
-    if (!c || !c->usable)
+    if (!c || !c->usable || c->uncertain)
         return FALSE;
-
-    /* Snapshot metrics while store/sink still valid; before Close. */
-    /* (callers read c->store_len / sink after return if acked) */
 
     if (c->fh_live && c->fh) {
         struct FileHandle *fh = BADDR(c->fh);
-
         if (fh->fh_Buf) {
             flush_rc = Flush(c->fh);
             c->flush_ok = (flush_rc != DOSFALSE) ? TRUE : FALSE;
         } else {
-            c->flush_ok = TRUE; /* nothing to flush */
+            c->flush_ok = TRUE;
         }
+        /* Record authoritative bytes AFTER flush, BEFORE Close frees FH. */
+        c->final_written = c->sink.written;
+        c->final_rejected = c->rejected_bytes;
+        c->final_tripped = c->sink.tripped;
+        c->final_store_len = c->store_len;
 
         close_rc = Close(c->fh) ? TRUE : FALSE;
         c->close_ok = close_rc;
         c->fh = (BPTR)0;
         c->fh_live = FALSE;
-        /* FH deallocated — do not touch fh / FreeDosObject. */
     } else {
         c->flush_ok = FALSE;
         c->close_ok = FALSE;
+        c->final_written = c->sink.written;
+        c->final_rejected = c->rejected_bytes;
+        c->final_tripped = c->sink.tripped;
+        c->final_store_len = c->store_len;
     }
 
-    c->die = TRUE;
-    if (c->handler && c->port)
-        Signal(&c->handler->pr_Task, 1UL << c->port->mp_SigBit);
-    else if (c->handler)
-        Signal(&c->handler->pr_Task, SIGBREAKF_CTRL_C);
-
-    acked = amigent_bound_wait_flag(&c->dead, 250);
+    amigent_bound_signal_die(c);
+    acked = c->dead || amigent_bound_wait_flag(&c->dead, 250);
     c->shutdown_acked = acked;
     if (!acked) {
         amigent_bound_mark_uncertain(c);
         return FALSE;
     }
 
+    /* Shutdown ack = final shared-state handover. No further handler access. */
+    c->handler = NULL;
+    c->port = NULL;
+    c->capture_complete = TRUE;
+    return TRUE;
+}
+
+static BOOL amigent_bounded_capture_materialise(struct amigent_bounded_capture *c,
+                                                BPTR out_file)
+{
+    LONG w;
+
+    if (!c || !c->capture_complete || c->uncertain || !out_file) {
+        if (c)
+            c->materialise_ok = FALSE;
+        return FALSE;
+    }
+    if (!c->store || c->final_store_len == 0) {
+        c->materialise_ok = TRUE;
+        return TRUE;
+    }
+    w = Write(out_file, c->store, (LONG)c->final_store_len);
+    c->materialise_ok = (w == (LONG)c->final_store_len) ? TRUE : FALSE;
+    return c->materialise_ok;
+}
+
+/* Free parent-owned buffers only after successful finalize (or failed open). */
+static void amigent_bounded_capture_release(struct amigent_bounded_capture *c)
+{
+    if (!c)
+        return;
+    if (c->uncertain)
+        return; /* retain full capture state */
     if (c->store) {
         FreeVec(c->store);
         c->store = NULL;
@@ -444,46 +507,22 @@ static BOOL amigent_bounded_capture_close(struct amigent_bounded_capture *c)
         FreeSignal(c->parent_sig);
         c->parent_sig = -1;
     }
-    c->handler = NULL;
     c->usable = FALSE;
-    return TRUE;
+    c->capture_complete = FALSE;
 }
 
-/*
- * Copy captured bytes after Flush and before Close frees them.
- * Safe only while fh still live or after flush snapshot into a caller buffer
- * taken before close. Preferred: call immediately before close while store live,
- * or use this mid-close helper that requires fh_live still true after flush.
- *
- * For daemon: call amigent_bounded_capture_materialise() before close to write
- * store into an owned scratch BPTR, then close.
- */
-static LONG amigent_bounded_capture_copy(const struct amigent_bounded_capture *c,
-                                         UBYTE *dst, ULONG dst_max)
+static LONG amigent_bounded_capture_copy_final(const struct amigent_bounded_capture *c,
+                                               UBYTE *dst, ULONG dst_max)
 {
     ULONG n;
-
-    if (!c || !dst || !c->store)
+    if (!c || !dst || !c->store || !c->capture_complete)
         return 0;
-    n = c->store_len;
+    n = c->final_store_len;
     if (n > dst_max)
         n = dst_max;
     if (n)
         CopyMem(c->store, dst, n);
     return (LONG)n;
-}
-
-static BOOL amigent_bounded_capture_materialise(struct amigent_bounded_capture *c,
-                                                BPTR out_file)
-{
-    LONG w;
-
-    if (!c || !c->usable || !out_file)
-        return FALSE;
-    if (!c->store || c->store_len == 0)
-        return TRUE;
-    w = Write(out_file, c->store, (LONG)c->store_len);
-    return w == (LONG)c->store_len;
 }
 
 static ULONG amigent_bounded_capture_overhead(const struct amigent_bounded_capture *c)
@@ -495,5 +534,4 @@ static ULONG amigent_bounded_capture_overhead(const struct amigent_bounded_captu
 }
 
 #endif /* !AMIGENT_BOUNDED_OUTPUT_HOST */
-
 #endif /* AMIGENT_BOUNDED_OUTPUT_CAPTURE_H */

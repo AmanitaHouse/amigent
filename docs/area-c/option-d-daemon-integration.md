@@ -25,3 +25,10 @@ Finalize metrics after Flush/Close/handover; unexpected I/O vs overflow;
 - Bounded capture ≠ arbitrary-command resource safety.
 - `resource_safe_ready()` stays false. PRs #32/#33 remain draft.
 - Reconnect/post-orphan disposable tests ≠ ATF halt-on-uncertainty exception.
+
+## Daemon scope freeze
+
+R97 exclusive-admission correction and native integrated protocol milestone accepted.
+Further AmiGent work on this spike is limited to the physical standalone harness /
+capture sync supporting the ApolloOS proposal. No further confined-EXEC daemon
+feature work under this freeze.

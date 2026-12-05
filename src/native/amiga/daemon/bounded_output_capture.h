@@ -140,6 +140,7 @@ struct amigent_bounded_capture {
     BOOL err_stream_ok;
     BOOL overflow_flush;       /* Flush failed because sink already tripped */
     BOOL unexpected_io_fail;   /* Flush/Close failed for a non-overflow reason */
+    volatile BOOL parent_wait_armed; /* parent armed for ack Signal (Forbid sync) */
 
     ULONG final_written;
     ULONG final_rejected;
@@ -320,22 +321,27 @@ static void amigent_bound_handler_finish(struct amigent_bounded_capture *c)
 {
     struct Task *parent;
     BYTE parent_sig;
+    BOOL armed;
 
     if (!c)
         return;
     /*
-     * R97: copy parent/sig, detach parent (no late Signal to a departed task),
-     * set dead, then Signal using locals. Preserve c->parent_sig until the
-     * parent releases the AllocSignal bit after acknowledgement.
+     * Complete sync (not pointer snapshot alone): under Forbid, detach parent,
+     * clear wait-arm, set dead, then Signal only if parent_wait_armed was set.
+     * Preserve c->parent_sig until parent FreeSignal after acknowledgement.
      */
+    Forbid();
     parent = c->parent;
     parent_sig = c->parent_sig;
+    armed = c->parent_wait_armed;
     c->parent = NULL;
+    c->parent_wait_armed = FALSE;
     c->port = NULL;
     c->handler = NULL;
-    c->dead = TRUE; /* final shared-state ownership handover */
-    if (parent && parent_sig >= 0)
+    c->dead = TRUE;
+    if (armed && parent && parent_sig >= 0)
         Signal(parent, 1UL << parent_sig);
+    Permit();
 }
 
 static void AMIGENT_SAVEDS amigent_bound_handler_entry(void)
@@ -357,12 +363,18 @@ static void AMIGENT_SAVEDS amigent_bound_handler_entry(void)
     }
     c->port = port;
     {
-        struct Task *parent = c->parent;
-        BYTE parent_sig = c->parent_sig;
+        struct Task *parent;
+        BYTE parent_sig;
+        BOOL armed;
 
+        Forbid();
+        parent = c->parent;
+        parent_sig = c->parent_sig;
+        armed = c->parent_wait_armed;
         c->ready = TRUE;
-        if (parent && parent_sig >= 0)
+        if (armed && parent && parent_sig >= 0)
             Signal(parent, 1UL << parent_sig);
+        Permit();
     }
 
     waitmask = 1UL << port->mp_SigBit;
@@ -432,8 +444,12 @@ static void amigent_bound_mark_uncertain(struct amigent_bounded_capture *c)
     /*
      * Detach parent so a live handler cannot Signal a departed parent.
      * Preserve parent_sig until the parent FreeSignal after ack / abandon.
+     * Clear wait-arm so finish will not Signal.
      */
+    Forbid();
     c->parent = NULL;
+    c->parent_wait_armed = FALSE;
+    Permit();
 }
 
 static void amigent_bound_signal_die(struct amigent_bounded_capture *c)
@@ -516,22 +532,41 @@ static BPTR amigent_bounded_capture_open(struct amigent_bounded_capture *c,
     c->handler->pr_Task.tc_UserData = c;
     Signal(&c->handler->pr_Task, SIGBREAKF_CTRL_F);
 
+    Forbid();
+    c->parent_wait_armed = TRUE;
+    Permit();
     if (!amigent_bound_wait_flag(&c->ready, 250) || !c->port) {
+        Forbid();
+        c->parent_wait_armed = TRUE; /* re-arm for dead ack */
+        Permit();
         amigent_bound_signal_die(c);
         if (!c->dead && !amigent_bound_wait_flag(&c->dead, 250)) {
             amigent_bound_mark_uncertain(c);
             return (BPTR)0;
         }
+        Forbid();
+        c->parent_wait_armed = FALSE;
+        Permit();
         goto fail_after_dead;
     }
 
+    Forbid();
+    c->parent_wait_armed = FALSE;
+    Permit();
+
     fh = AllocDosObject(DOS_FILEHANDLE, NULL);
     if (!fh) {
+        Forbid();
+        c->parent_wait_armed = TRUE;
+        Permit();
         amigent_bound_signal_die(c);
         if (!c->dead && !amigent_bound_wait_flag(&c->dead, 250)) {
             amigent_bound_mark_uncertain(c);
             return (BPTR)0;
         }
+        Forbid();
+        c->parent_wait_armed = FALSE;
+        Permit();
         goto fail_after_dead;
     }
 
@@ -623,8 +658,14 @@ static BOOL amigent_bounded_capture_finalize(struct amigent_bounded_capture *c)
         c->unexpected_io_fail = TRUE;
     }
 
+    Forbid();
+    c->parent_wait_armed = TRUE;
+    Permit();
     amigent_bound_signal_die(c);
     acked = c->dead || amigent_bound_wait_flag(&c->dead, 250);
+    Forbid();
+    c->parent_wait_armed = FALSE;
+    Permit();
     c->shutdown_acked = acked;
     if (!acked) {
         amigent_bound_mark_uncertain(c);

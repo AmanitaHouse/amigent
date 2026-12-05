@@ -1,52 +1,27 @@
 # Option D — daemon integration (draft confined EXEC)
 
-## What changed (R94/R95/R96)
+## R94/R95/R96 residual
 
-Confined EXEC (`arg=1`) uses `amigent_bounded_capture_*` with positive finite
-admission before allocation:
-
-1. `amigent_bound_admit(ceiling)` — refuse zero ceiling, refuse when uncertain
-   sessions are at cap, refuse when free mem cannot cover simultaneous budget.
-2. Open bounded SYS_Output FH; open error stream as `NIL:` and record whether
-   that open succeeded (do not assume filtered `NP_Error` tags guarantee NIL:
-   routing — capture rides on SYS_Output alone).
-3. `SystemTags` with `NP_CloseOutput FALSE`.
-4. **Finalize** — Flush/Close, retain authoritative `final_*` evidence, await
-   handler shutdown ack (final shared-state ownership handover).
-5. **Materialise** final store bytes into owned scratch.
-6. **Release** parent-owned buffers only after successful finalize.
-
-Command `rc`, capture completion, materialisation, and cleanup status are
-independent. Uncertain handler shutdown or incomplete capture refuses ordinary
-EXEC success (`capture uncertain` / `capture incomplete` / materialise fault).
-Sticky overflow still refuses send with `output limit`, independent of `rc`.
-
-## Ownership (R95)
-
-- `c_exec` copies channel-owned values (`sig`, `name`) before orphan handover;
-  never accesses `r` after `Permit` when orphaned.
-- Shutdown acknowledgement ends shared capture ownership — no further handler
-  accesses.
-- Startup failure when the handler has already exited does not signal a stale
-  process pointer (`amigent_bound_signal_die`).
-- Uncertain sessions retain full capture state (not buffers alone) and gate
-  further admissions (`AMIGENT_BOUND_UNCERTAIN_MAX`).
-- Harness/smoke allocate capture via `AllocVec` (not stack).
-
-## Budget (R96)
-
-`amigent_bound_budget_bytes(ceiling)` accounts for:
-
-- simultaneous capture store + RAM scratch materialisation twin (`2 * ceiling`)
-- handler stack 4096, runner stack 8192, command stack 65536
-- process/FH bands, default DOS buffer band, protocol band
-
-`amigent_bound_echo_reserve()` is the minimum reserve for the narrow Echo test
-(Echo capture + safety margin). Bounded capture ≠ arbitrary-command resource
-safety.
+1. **Finalize** — Flush, Close, handler shutdown ack (final shared-state handover),
+   then latch authoritative `final_*` metrics. Unexpected Flush/Close failure
+   (non-overflow) → `capture io failure` / incomplete; overflow Flush while
+   tripped is recorded as `overflow_flush` and does not masquerade as success
+   without trip handling.
+2. **Materialise** — Write final store; **Close** outcome recorded (`mat_close_ok`).
+3. **send_output** — Copy failure category before `FreeVec(r)`; require
+   `size == final_store_len` before transmission; sticky overflow still
+   `output limit`.
+4. **Handler exit** — Clear parent/sig, set `dead` (handover), signal using
+   locals only; `signal_die` re-checks against exit; uncertain detaches parent.
+5. **Admit** — Explicit `AMIGENT_BOUND_CEILING_MAX`; overflow-safe budget;
+   exclusive `confined_live` through runner completion including orphan;
+   any `uncertain_live` blocks further confined admits.
+6. **RAM:** — `ram-handler` path or SegList = verified; empty Handler+SegList
+   with live task requires create/delete probe (operator-attested bound).
+   Arbitrary `dol_Task` alone is not volatility proof.
 
 ## Non-claims
 
-- AmigaOS 3.1 success ≠ ApolloOS R10.
-- `resource_safe_ready()` stays false until review + ApolloOS plan execution.
-- PRs #32/#33 remain draft/unmerged.
+- Bounded capture ≠ arbitrary-command resource safety.
+- `resource_safe_ready()` stays false. PRs #32/#33 remain draft.
+- Reconnect/post-orphan disposable tests ≠ ATF halt-on-uncertainty exception.

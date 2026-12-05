@@ -441,6 +441,156 @@ static void case_buffered_flush(void)
     free_cap(cap);
 }
 
+
+static void case_finalize_requires_handover_metrics(void)
+{
+    struct amigent_bounded_capture *cap;
+    struct case_metrics m;
+    BPTR out;
+    UBYTE block[8];
+    LONG w;
+
+    memset(&m, 0, sizeof m);
+    m.name = "finalize_metrics_after_handover";
+    Printf((CONST_STRPTR) "CASE finalize_metrics_after_handover\n");
+    cap = alloc_cap();
+    if (!cap) {
+        fail((CONST_STRPTR) "AllocVec");
+        return;
+    }
+    out = amigent_bounded_capture_open(cap, 16, 16, FALSE);
+    if (!out) {
+        fail((CONST_STRPTR) "open");
+        free_cap(cap);
+        return;
+    }
+    memset(block, 'A', sizeof block);
+    w = Write(out, block, 8);
+    expect(w == 8, (CONST_STRPTR) "write 8");
+    /* Before finalize, final_* must not yet be authoritative latch. */
+    expect(cap->final_store_len == 0, (CONST_STRPTR) "final_store_len unset pre-finalize");
+    if (!finalize_session(cap, &m, TRUE)) {
+        free_cap(cap);
+        return;
+    }
+    expect(m.capture_complete, (CONST_STRPTR) "complete after handover");
+    expect(m.written == 8, (CONST_STRPTR) "final_written after handover");
+    expect(m.captured_len == 8, (CONST_STRPTR) "final_store_len after handover");
+    expect(m.mat_len == 8, (CONST_STRPTR) "materialised exact length");
+    print_metrics(&m);
+    free_cap(cap);
+}
+
+
+static void case_unexpected_close_fails_closed(void)
+{
+    struct amigent_bounded_capture *cap;
+    BPTR out;
+    UBYTE block[4];
+    LONG w;
+
+    Printf((CONST_STRPTR) "CASE unexpected_close_fails_closed\n");
+    cap = alloc_cap();
+    if (!cap) {
+        fail((CONST_STRPTR) "AllocVec");
+        return;
+    }
+    out = amigent_bounded_capture_open(cap, 16, 16, FALSE);
+    if (!out) {
+        fail((CONST_STRPTR) "open");
+        free_cap(cap);
+        return;
+    }
+    memset(block, 'B', sizeof block);
+    w = Write(out, block, 4);
+    expect(w == 4, (CONST_STRPTR) "write 4");
+    /*
+     * Failure injection: Close the real FH, then leave fh_live set with a null
+     * BPTR so finalize takes the unexpected I/O path (not overflow). Handler
+     * shutdown must still complete without lifetime uncertainty.
+     */
+    Close(out);
+    cap->fh = (BPTR)0;
+    cap->fh_live = TRUE;
+    expect(!amigent_bounded_capture_finalize(cap), (CONST_STRPTR) "finalize fails closed");
+    expect(cap->unexpected_io_fail, (CONST_STRPTR) "unexpected_io_fail latched");
+    expect(!cap->overflow_flush, (CONST_STRPTR) "not overflow_flush");
+    expect(!cap->uncertain, (CONST_STRPTR) "not lifetime uncertain");
+    expect(!cap->capture_complete, (CONST_STRPTR) "not capture_complete");
+    expect(cap->dead, (CONST_STRPTR) "handler dead after handover");
+    amigent_bounded_capture_release(cap);
+    free_cap(cap);
+}
+
+static void case_materialise_null_fails(void)
+{
+    struct amigent_bounded_capture *cap;
+    BPTR out;
+    UBYTE block[4];
+    LONG w;
+
+    Printf((CONST_STRPTR) "CASE materialise_null_fails\n");
+    cap = alloc_cap();
+    if (!cap) {
+        fail((CONST_STRPTR) "AllocVec");
+        return;
+    }
+    out = amigent_bounded_capture_open(cap, 16, 16, FALSE);
+    if (!out) {
+        fail((CONST_STRPTR) "open");
+        free_cap(cap);
+        return;
+    }
+    memset(block, 'C', sizeof block);
+    w = Write(out, block, 4);
+    expect(w == 4, (CONST_STRPTR) "write 4");
+    if (!amigent_bounded_capture_finalize(cap)) {
+        fail((CONST_STRPTR) "finalize");
+        free_cap(cap);
+        return;
+    }
+    expect(cap->capture_complete, (CONST_STRPTR) "complete before materialise");
+    expect(!amigent_bounded_capture_materialise(cap, (BPTR)0),
+           (CONST_STRPTR) "null materialise fails");
+    expect(!cap->materialise_ok, (CONST_STRPTR) "materialise_ok false");
+    amigent_bounded_capture_release(cap);
+    free_cap(cap);
+}
+
+
+static void case_exclusive_and_uncertain_admit(void)
+{
+    ULONG budget = 0;
+
+    Printf((CONST_STRPTR) "CASE exclusive_and_uncertain_admit\n");
+    expect(amigent_bound_confined_begin(), (CONST_STRPTR) "first confined begin");
+    expect(!amigent_bound_confined_begin(), (CONST_STRPTR) "second confined refused");
+    expect(!amigent_bound_admit(32, &budget), (CONST_STRPTR) "admit blocked while confined");
+    amigent_bound_confined_end();
+    expect(amigent_bound_admit(32, &budget), (CONST_STRPTR) "admit after confined end");
+
+    amigent_bound_uncertain_live = 1;
+    expect(!amigent_bound_admit(32, &budget), (CONST_STRPTR) "admit blocked while uncertain");
+    expect(!amigent_bound_confined_begin(), (CONST_STRPTR) "confined begin blocked while uncertain");
+    amigent_bound_uncertain_live = 0;
+    expect(amigent_bound_confined_begin(), (CONST_STRPTR) "confined begin after clear");
+    amigent_bound_confined_end();
+}
+
+static void case_admit_ceiling_bounds(void)
+{
+    ULONG budget = 0;
+
+    Printf((CONST_STRPTR) "CASE admit_ceiling_bounds\n");
+    expect(!amigent_bound_ceiling_ok(0), (CONST_STRPTR) "refuse zero");
+    expect(amigent_bound_ceiling_ok(AMIGENT_BOUND_CEILING_MAX), (CONST_STRPTR) "max ok");
+    expect(!amigent_bound_ceiling_ok(AMIGENT_BOUND_CEILING_MAX + 1),
+           (CONST_STRPTR) "refuse max+1");
+    expect(amigent_bound_budget_bytes_safe(32, &budget), (CONST_STRPTR) "budget safe 32");
+    expect(!amigent_bound_budget_bytes_safe(0xFFFFFFFFUL, &budget),
+           (CONST_STRPTR) "refuse wrap");
+}
+
 int main(void)
 {
     struct Library *base;
@@ -458,6 +608,11 @@ int main(void)
            (LONG)DosBase->lib_Version, (LONG)DosBase->lib_Revision);
 
     case_alloc_accounting();
+    case_admit_ceiling_bounds();
+    case_exclusive_and_uncertain_admit();
+    case_finalize_requires_handover_metrics();
+    case_unexpected_close_fails_closed();
+    case_materialise_null_fails();
     case_dos_exact_and_span();
     case_buffered_flush();
     case_echo_oracle();

@@ -4683,6 +4683,7 @@ static BOOL c_volumes(struct link *l)
 }
 
 #include "exec_scratch.h"
+#include "bounded_output_capture.h"
 
 /* EXEC: a runner process calls SystemTags, so the channel can watch the clock
  * and break the command. Whoever finishes last frees the run. */
@@ -4697,6 +4698,7 @@ struct run {
     struct amigent_scratch scratch;  /* out[] holds classic or confined path */
     BOOL confined;                   /* arg=1: reply carries a cleanup byte */
     UBYTE cleanup;                   /* AMIGENT_SCRATCH_CLEANUP_* */
+    BOOL overflow_tripped;           /* sticky Write ceiling during capture */
 };
 
 /* True when the DOS device named RAM uses a ram-handler (volatile). */
@@ -4798,30 +4800,99 @@ static BPTR copy_path(void)
 static void AMIGENT_SAVEDS runner_main(void)
 {
     struct run *r;
-    BPTR in, out, old = 0;
+    BPTR in, out, errfh = 0, old = 0;
     BOOL orphan;
+    struct amigent_bounded_capture *bound = NULL;
 
     Wait(SIGBREAKF_CTRL_F);
     r = FindTask(NULL)->tc_UserData;
     if (r->dir)
         old = CurrentDir(r->dir);  /* the shell starts in a copy of it */
     in = Open("NIL:", MODE_OLDFILE);
-    /* Confined: file already created exclusively. Classic: MODE_NEWFILE creates. */
-    out = Open(r->scratch.out, r->confined ? MODE_READWRITE : MODE_NEWFILE);
-    if (out && !r->confined)
-        r->scratch.owned_out = TRUE;  /* classic capture: we created/replaced this name */
     r->rc = -1;
-    if (in && out) {
-        r->rc = SystemTags(r->line, SYS_Input, in, SYS_Output, out,
-                           NP_Error, out, NP_CloseError, FALSE, NP_Name, (ULONG)r->name,
-                           NP_Path, copy_path(),
-                           NP_StackSize, 65536, NP_Priority, 0, NP_WindowPtr, -1, TAG_END);
-        if (r->rc == -1)
+    r->overflow_tripped = FALSE;
+
+    if (r->confined) {
+        ULONG ceiling = r->scratch.max_bytes;
+        ULONG store_cap = ceiling ? ceiling : 1UL;
+
+        /*
+         * Bounded capture replaces unbounded Open(scratch) for SYS_Output.
+         * NP_CloseOutput FALSE: we own Flush/snapshot/Close of the custom FH.
+         * Error stream is NIL: with NP_CloseError FALSE — we Close it; do not
+         * rely on NP_Error for capture (filtered on some SystemTags builds).
+         * Classic interactive EXEC (arg=0) keeps the historical shared-error path.
+         */
+        errfh = Open("NIL:", MODE_NEWFILE);
+        bound = AllocVec(sizeof(*bound), MEMF_PUBLIC | MEMF_CLEAR);
+        if (bound && in && errfh) {
+            out = amigent_bounded_capture_open(bound, ceiling, store_cap, FALSE);
+            if (out) {
+                r->rc = SystemTags(r->line, SYS_Input, in, SYS_Output, out,
+                                   NP_CloseOutput, FALSE,
+                                   NP_Error, errfh, NP_CloseError, FALSE,
+                                   NP_Name, (ULONG)r->name,
+                                   NP_Path, copy_path(),
+                                   NP_StackSize, 65536, NP_Priority, 0, NP_WindowPtr, -1,
+                                   TAG_END);
+                if (r->rc == -1)
+                    r->err = IoErr();
+                r->overflow_tripped = bound->sink.tripped ? TRUE : FALSE;
+                {
+                    BPTR mf = Open(r->scratch.out, MODE_NEWFILE);
+
+                    if (mf) {
+                        if (!amigent_bounded_capture_materialise(bound, mf) &&
+                            bound->store_len)
+                            r->err = IoErr() ? IoErr() : ERROR_DISK_FULL;
+                        Close(mf);
+                        r->scratch.owned_out = TRUE;
+                    }
+                }
+                if (!amigent_bounded_capture_close(bound)) {
+                    /* Uncertain handler shutdown — leak capture conservatively. */
+                    bound = NULL;
+                } else {
+                    FreeVec(bound);
+                    bound = NULL;
+                }
+            } else if (bound->uncertain) {
+                bound = NULL; /* leak */
+                r->err = ERROR_NO_FREE_STORE;
+            } else {
+                FreeVec(bound);
+                bound = NULL;
+                r->err = ERROR_NO_FREE_STORE;
+            }
+        } else {
+            r->err = IoErr() ? IoErr() : ERROR_NO_FREE_STORE;
+            if (bound) {
+                FreeVec(bound);
+                bound = NULL;
+            }
+        }
+        if (errfh)
+            Close(errfh);
+    } else {
+        /* Classic interactive path unchanged. */
+        out = Open(r->scratch.out, MODE_NEWFILE);
+        if (out)
+            r->scratch.owned_out = TRUE;
+        if (in && out) {
+            r->rc = SystemTags(r->line, SYS_Input, in, SYS_Output, out,
+                               NP_Error, out, NP_CloseError, FALSE, NP_Name, (ULONG)r->name,
+                               NP_Path, copy_path(),
+                               NP_StackSize, 65536, NP_Priority, 0, NP_WindowPtr, -1, TAG_END);
+            if (r->rc == -1)
+                r->err = IoErr();
+        } else
             r->err = IoErr();
-    } else
-        r->err = IoErr();
-    if (in) Close(in);
-    if (out) Close(out);
+        if (out)
+            Close(out);
+    }
+
+    if (in)
+        Close(in);
     if (r->dir)
         CurrentDir(old);
     Forbid();
@@ -4888,10 +4959,11 @@ static BOOL send_output(struct link *l, struct run *r)
     else {
         Seek(fh, 0, OFFSET_END);
         size = Seek(fh, 0, OFFSET_BEGINNING);
-        if (r->confined && r->scratch.max_bytes && size > r->scratch.max_bytes) {
+        if (r->confined &&
+            ((r->scratch.max_bytes && size > r->scratch.max_bytes) || r->overflow_tripped)) {
             Close(fh);
             FreeVec(chunk);
-            /* Oversize: refuse the send; leave the capture for evidence. */
+            /* Oversize or sticky Write-ceiling trip: refuse send; retain evidence. */
             amigent_scratch_abandon(&r->scratch);
             if (r->dir)
                 UnLock(r->dir);

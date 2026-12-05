@@ -457,37 +457,33 @@ static void amigent_bound_signal_die(struct amigent_bounded_capture *c)
     struct Process *handler;
     struct MsgPort *port;
     ULONG sigmask;
-    BOOL use_port;
 
     if (!c)
         return;
     /*
-     * R98: Forbid-synchronised die latch against handler/port retirement.
-     * Do not Signal from a stale port pointer after the handler has cleared it.
+     * R99: complete shutdown sync — latch die, re-validate handler/port
+     * retirement, and Signal while still Forbid'd so the handler cannot
+     * clear port/handler before the Signal completes (Permit-before-Signal
+     * left that race open).
      */
     Forbid();
-    if (c->dead) {
+    if (c->dead || !c->handler) {
         Permit();
         return;
     }
     handler = c->handler;
-    if (!handler) {
-        Permit();
-        return;
-    }
     c->die = TRUE;
     if (c->dead || c->handler != handler) {
         Permit();
         return;
     }
     port = c->port;
-    use_port = (port != NULL);
-    if (use_port)
+    if (port)
         sigmask = 1UL << port->mp_SigBit;
     else
         sigmask = SIGBREAKF_CTRL_C;
-    Permit();
     Signal(&handler->pr_Task, sigmask);
+    Permit();
 }
 
 static BPTR amigent_bounded_capture_open(struct amigent_bounded_capture *c,

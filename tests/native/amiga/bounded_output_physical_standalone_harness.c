@@ -29,9 +29,9 @@
 #define ORACLE_OUT     "ATEST_ORACLE_OK"
 #define ORACLE_LEN     15UL /* strlen(ATEST_ORACLE_OK) */
 /* Defaults: existing disposable/read-only load volume — never C:. */
-#define SELF_DEFAULT     "DH1:Harness/bounded_output_physical_standalone_harness"
-#define WRITER_DEFAULT   "DH1:Harness/bounded_flood_writer"
-#define APPROVED_DEFAULT "DH1:Harness/sa-approved.digests"
+#define SELF_DEFAULT     "RAM:atest-apollo-load/bounded_output_physical_standalone_harness"
+#define WRITER_DEFAULT   "RAM:atest-apollo-load/bounded_flood_writer"
+#define APPROVED_DEFAULT "RAM:atest-apollo-load/sa-approved"
 
 static struct Library *DosBase;
 static int g_fail;
@@ -43,6 +43,7 @@ static int g_attest_ram;
 static int g_force_assert;
 static int g_force_cleanup_fail;
 static int g_cleanup_uncertain;
+static int g_lifetime_uncertain; /* retain live handler; skip ordinary cleanup */
 static ULONG g_owner_tok = 1;
 static char g_self_path[108];
 static char g_writer_src[108];
@@ -634,6 +635,7 @@ static void retain_uncertain(struct amigent_bounded_capture *c, CONST_STRPTR why
            (ULONG)why);
     g_halt = 1;
     g_fail++;
+    g_lifetime_uncertain = 1; /* do not assume safe termination for ordinary cleanup */
     (void)c;
     release_res();
 }
@@ -1066,6 +1068,7 @@ int main(void)
     g_force_assert = 0;
     g_force_cleanup_fail = 0;
     g_cleanup_uncertain = 0;
+    g_lifetime_uncertain = 0;
     strcpy(g_self_path, SELF_DEFAULT);
     strcpy(g_writer_src, WRITER_DEFAULT);
     strcpy(g_approved_path, APPROVED_DEFAULT);
@@ -1095,7 +1098,7 @@ int main(void)
     DosBase = base;
     ((struct Process *)FindTask(NULL))->pr_WindowPtr = (APTR)-1L;
 
-    say((CONST_STRPTR) "physical_standalone_harness tip-bound R98");
+    say((CONST_STRPTR) "physical_standalone_harness tip-bound R99");
     Printf((CONST_STRPTR) "dos.library %ld.%ld  echo_ceiling=%lu flood_ceiling=%lu\n",
            (LONG)DosBase->lib_Version, (LONG)DosBase->lib_Revision,
            ECHO_CEILING, FLOOD_CEILING);
@@ -1143,22 +1146,31 @@ int main(void)
         case_flood_sticky();
 
     /*
-     * Functional FAIL-STOP / FORCE_ASSERT: capture already torn down safely —
-     * still delete owned RAM objects. UNCERTAIN-HALT with live handler: do not
-     * free handler resources; owned RAM cleanup still attempted only when no
-     * cleanup_uncertain latch yet (retain path sets halt but not cleanup flag).
+     * Ordinary FAIL-STOP / FORCE_ASSERT: capture torn down safely — owned RAM
+     * cleanup proceeds. Genuine lifetime uncertainty: skip ordinary cleanup that
+     * assumes safe termination; preserve ownership; operator recovery = reboot.
      */
-    cleanup_ok = owned_cleanup();
-    if (!cleanup_ok) {
-        say((CONST_STRPTR) "CLEANUP-FAIL: ownership preserved for recovery");
+    if (g_lifetime_uncertain) {
+        cleanup_ok = FALSE;
+        g_cleanup_uncertain = 1;
+        say((CONST_STRPTR)
+            "SKIP ordinary cleanup: lifetime uncertain; ownership preserved; recovery = reboot");
+        Printf((CONST_STRPTR)
+               "ownership retained for recovery: ns=%ld mat=%ld writer=%ld\n",
+               (LONG)g_owned_ns, (LONG)g_owned_mat, (LONG)g_owned_writer);
+    } else {
+        cleanup_ok = owned_cleanup();
+        if (!cleanup_ok) {
+            say((CONST_STRPTR) "CLEANUP-FAIL: ownership preserved for recovery");
+        }
     }
 
     CloseLibrary(DosBase);
-    if (g_fail || g_halt || !cleanup_ok || g_cleanup_uncertain ||
+    if (g_fail || g_halt || !cleanup_ok || g_cleanup_uncertain || g_lifetime_uncertain ||
         g_owned_ns || g_owned_mat || g_owned_writer) {
         Printf((CONST_STRPTR)
-               "%ld FAIL (halt=%ld cleanup_ok=%ld owned ns=%ld mat=%ld writer=%ld)\n",
-               (LONG)g_fail, (LONG)g_halt, (LONG)cleanup_ok,
+               "%ld FAIL (halt=%ld cleanup_ok=%ld uncertain=%ld owned ns=%ld mat=%ld writer=%ld)\n",
+               (LONG)g_fail, (LONG)g_halt, (LONG)cleanup_ok, (LONG)g_lifetime_uncertain,
                (LONG)g_owned_ns, (LONG)g_owned_mat, (LONG)g_owned_writer);
         return RETURN_FAIL;
     }

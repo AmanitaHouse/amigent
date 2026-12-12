@@ -43,6 +43,15 @@ def test_a_changed_source_with_the_same_version_is_found(tmp_path):
     assert "changed since" in binaries_current.problems(bin_dir, native, record)[0]
 
 
+def test_a_windows_checkout_with_crlf_is_the_same_source(tmp_path):
+    native, bin_dir, record = _tree(tmp_path)
+    src = native / "tools" / "amigent-levels.c"
+    src.write_bytes(src.read_bytes().replace(b"\r\n", b"\n"))
+    binaries_current.note(["amigent-levels"], bin_dir, native, record)
+    src.write_bytes(src.read_bytes().replace(b"\n", b"\r\n"))
+    assert binaries_current.problems(bin_dir, native, record) == []
+
+
 def test_a_program_swapped_without_a_record_is_found(tmp_path):
     native, bin_dir, record = _tree(tmp_path)
     binaries_current.note(["amigent-levels"], bin_dir, native, record)

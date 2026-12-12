@@ -95,8 +95,11 @@ def _sources(name: str) -> tuple[str, ...]:
 
 
 def source_blob(name: str, native: Path = NATIVE) -> str:
-    """blob() of the source; of all of them one after the other when there are more."""
-    return blob(b"".join((native / part).read_bytes() for part in _sources(name)))
+    """blob() of the source; of all of them one after the other when there are more.
+
+    Line ends count as LF, as git stores them: a checkout on Windows has CRLF.
+    """
+    return blob(b"".join((native / part).read_bytes().replace(b"\r\n", b"\n") for part in _sources(name)))
 
 
 def read_record(record: Path = RECORD) -> dict:

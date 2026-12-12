@@ -45,7 +45,7 @@ def test_source_only_repository_excludes_prebuilt_apollo_binaries():
     for name in CLASSIC_BINARIES:
         data = _packaged(name)
         assert data.startswith(HUNK)
-    assert FILES == ("amigentd", "amigentd.000")
+    assert FILES == ("amigentd", "amigentd.000", "amigentd.os4")
 
 
 def test_guide_and_workflow_document_source_build_and_ci_verification():

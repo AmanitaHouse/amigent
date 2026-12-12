@@ -39,7 +39,7 @@ it the lines themselves instead.
 
 Copy [`amigentd`](../src/amigent/amiga/bin/amigentd) to the Amiga, or unpack
 the archive from Aminet or the releases. If the Amiga has a browser or wget but
-no other way in, `amigent-setup --serve` (see below) offers `amigentd` and `amigentd.000` on the
+no other way in, `amigent-setup --serve` (see below) offers all three builds on the
 network for 30 minutes and prints the address to open. Then start it:
 double-click the icon, or `amigentd SETUP` in a Shell (`amigentd.000 SETUP` on a
 68000, `amigentd.os4 SETUP` on AmigaOS 4).

@@ -122,6 +122,7 @@ Versions follow [semver](https://semver.org). The number lives in
   against AmiSSL 6's, TLS crashed as soon as it loaded the certificate, and the build now
   stops instead; the release check also looks into the program for where it calls AmiSSL.
   Thanks to kaffeine1. (#87)
+- `amigent-setup --serve` offers `amigentd.os4` too.
 - On AmigaOS 4 `amiga_job` with several lines returns their output again; it was lost,
   because a redirection of Execute does not hold for the lines of its script there. For a
   lone `Execute script` the answer says that its output is missing.

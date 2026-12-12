@@ -1,7 +1,7 @@
 """Bootstrap: beam amigentd to the Amiga over the wire, no floppy swapping.
 
-`amigent-setup --serve` spins up a tiny web server on this PC with amigentd and
-amigentd.000. On the Amiga, open the printed address in a browser, or fetch
+`amigent-setup --serve` spins up a tiny web server on this PC with amigentd,
+amigentd.000 and amigentd.os4. On the Amiga, open the printed address in a browser, or fetch
 the file from a Shell. Under WSL the server runs in Windows Python, because the
 LAN can't reach servers inside WSL.
 """
@@ -20,7 +20,7 @@ from .platform_util import in_wsl, windows_exe
 
 AMIGA_BIN = AMIGA / "bin"
 
-FILES = ("amigentd", "amigentd.000")
+FILES = ("amigentd", "amigentd.000", "amigentd.os4")
 
 
 def _windows_folder() -> tuple[Path, str]:
@@ -63,7 +63,7 @@ def serve(port: int = 8001, minutes: int = 30) -> int:
     print(f"""Serving amigentd at {url} for {minutes} minutes (Ctrl-C ends it sooner).
 
 On the Amiga, open {url} in a browser and save amigentd (amigentd.000 on a
-plain 68000) to RAM:. Or, if it has wget, in a Shell:
+plain 68000, amigentd.os4 on AmigaOS 4) to RAM:. Or, if it has wget, in a Shell:
 
     wget -O RAM:amigentd {url}amigentd
     Protect RAM:amigentd +e

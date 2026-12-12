@@ -16,10 +16,10 @@ and files on one port. Older installs also had amigactld; it keeps working.
 
 **How do I see on the Amiga who is connected?**
 Double-click `amigent-status` in the Amigent folder (`SYS:amigent` after setup).
-Its window shows amigentd's version, uptime, encryption and every connection
-with its address, refreshed every 2 seconds. Scripts get the same from the
-ARexx port `AMIGENT`: `STATUS`, `CLIENTS`, `VERSION`, `PAUSE`, `RESUME`,
-`ACTIVATEWINDOW`, `TYPE`, `KEY`, `BUSY`, `HELP` and `QUIT`.
+Its window shows amigentd's version, uptime, encryption, every connection
+with its address and, from 1.8.0, whose turn it is, refreshed every 2 seconds.
+Scripts get the same from the ARexx port `AMIGENT` with `STATUS`, `CLIENTS` and
+`HANDS`; all its commands are in [the protocol](PROTOCOL.md#arexx).
 
 **Can I watch on the Amiga what the agent does?**
 Double-click `amigent-monitor` in the Amigent folder. Its window lists every tool
@@ -27,6 +27,16 @@ the agent calls and the commands, files, clicks and keys that reach amigentd, as
 they happen. It never takes the input focus, so the agent's typing still goes where
 it should. Beside the log it shows the data rates of the last minute, totals and how
 much the agent did.
+
+**Can several AI agents use one Amiga?**
+Yes, from 1.8.0. Looking is always free; for an install or a test run an agent
+takes a turn and the others wait in line. See
+[Several agents, one Amiga](GUIDE.md#several-agents-one-amiga).
+
+**How do I stop the agents for a moment?**
+Press Ctrl Alt H on the Amiga, click *Pause agents* in the remote desktop, or use
+the button in `amigent-status`. The same again lets them go on. While you use the
+mouse or keyboard they wait by themselves.
 
 **Does Amigent get along with other AI bridges?**
 They use other ports, so both can be installed. What they share is the one mouse and
@@ -54,10 +64,13 @@ A PowerPC board (WarpOS or PowerUP) on a classic Amiga is fine: amigentd runs on
 the 68k side as usual, and Amigent names the PowerPC software it finds, so the
 agent can pick the matching version of a program. `amiga_ppc` tells the card,
 the kernel, the flash ROM and known conflicts, and the agent can build and
-watch WarpOS programs (see the guide). AmigaOS 4 and MorphOS run
-amigentd only through their 68k emulation. Commands, files, mouse and keys
-should work there, the screen text probably not; Amigent says so when it
-meets one of them.
+watch WarpOS programs (see the guide).
+
+AmigaOS 4 has a native build from 1.8.0 on, `amigentd.os4`; `amigent-setup` and
+the updates pick it. Commands, files, pictures, mouse and keys work as usual;
+what it leaves out is in the [guide](GUIDE.md#amigaos-4). MorphOS runs the 68k
+amigentd through its emulation: commands, files, mouse and keys should work
+there, the screen text probably not; Amigent says so when it meets it.
 
 **Does it run on a 68000?**
 Use `amigentd.000`; `amigent-setup` picks it by itself. On a 7 MHz 68000 a whole
@@ -197,9 +210,12 @@ the remote desktop, *Automatic* sends parts with many colours roughly first
 over a slow line and exact once the screen is still; the chip in the status bar
 shows how far that got. Chipset screens always come in their exact colours.
 
-**A game doesn't show up in the screenshot.**
-`amigentd` reads the frontmost Intuition screen. Software that takes over the
-hardware, such as a WHDLoad game, isn't in there. With a USB HDMI capture stick
+**A game or a tracker doesn't show up in the screenshot.**
+From 1.8.0 a display that a program loads through the system (LoadView) is in the
+picture by itself. For one that drives the chipset directly while the system
+still runs, such as ProTracker, the agent uses `amiga_screenshot(copper="auto")`;
+sprites are missing there. A WHDLoad game switches the system off, and amigentd
+with it. With a USB HDMI capture stick
 the remote desktop and `amiga_screenshot` can show the Amiga's own video output
 instead; see [Programs without the OS](GUIDE.md#programs-without-the-os).
 
@@ -244,6 +260,10 @@ picture, and your own pointer reacts without waiting for the network.
 It's fine: a second start opens the window of the viewer that already runs. If
 the agent is connected but hasn't opened the viewer yet, better ask the agent to
 open it, so both share one connection to the screen service.
+
+**Clicks don't reach ProTracker or a game.**
+Such programs read the mouse from the hardware. From 1.8.0 the agent can click and
+move through the mouse port itself (`hardware=True`), except on AmigaOS 4.
 
 **Keys in a game don't work.**
 Switch the keyboard to *Direct*. Text mode presses and releases every character

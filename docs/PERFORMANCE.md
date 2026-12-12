@@ -25,8 +25,9 @@ What makes the difference:
   PackBits, optionally the difference to the previous tile, to the row above,
   or to the same picture scrolled, whichever is smallest.
 - **Graphics-card screens** go out as tiles with their own palette of 2 to 16
-  colours where that fits, else as 8-bit colour: a 1920×1080 Workbench drops
-  from 128 KB to 88 KB, and over a plipbox from 9.6–13.1 s to 3.0–4.7 s.
+  colours where that fits. Other tiles travel in full colour from 1.8.0 on, as
+  three packed planes, or as 8-bit colour with *Economical*. With 8-bit colour
+  a 1920×1080 Workbench drops from 128 KB to 88 KB, and over a plipbox from 9.6–13.1 s to 3.0–4.7 s.
 - **Input between tiles.** Mouse moves, clicks and keys arriving while a frame
   is on its way are carried out at once, not after it.
 - **No tiny packets.** The plipbox pays per packet, so frames are sent in large
@@ -54,7 +55,10 @@ Measured on a real A1200 (PiStorm, 1920×1080 RTG Workbench) over its plipbox:
 | one line typed in a Shell | 6.2 MB, about 124 s | 3.2 KB, 0.17 s |
 | nothing changed | 6.2 MB, about 124 s | 12 bytes, 7 ms |
 
-The raw figure is plain arithmetic: 1920 × 1080 × 3 bytes at 50 KB/s.
+The raw figure is plain arithmetic: 1920 × 1080 × 3 bytes at 50 KB/s. Amigent's
+were taken with 256 colours, which the remote desktop still offers as *Economical*;
+full colour, the default from 1.8.0 on, takes more data where a tile has more than
+16 colours.
 
 ## A ZZ9000
 

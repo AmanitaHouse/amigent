@@ -10,22 +10,36 @@ stack with `bsdsocket.library` such as
 Roadshow, and a network connection. A plipbox on the parallel port is enough.
 `amigentd` comes in builds for the 68020 and up, as `amigentd.000` for a
 plain 68000 and as `amigentd.os4` for AmigaOS 4 (native PowerPC); `amigent-setup`
-picks the right one. A Vampire's 68080 runs the plain `amigentd`. The AmigaOS 4
-build does not read screen text, the debug log or tracepoints yet. An RTG graphics card is optional: chipset screens, HAM included, are
-read too. A plain 68000 at 7 MHz sends a whole 640×256 Workbench screen in
+picks the right one. A Vampire's 68080 runs the plain `amigentd`. An RTG graphics
+card is optional: chipset screens, HAM included, are read too. A plain 68000 at 7 MHz sends a whole 640×256 Workbench screen in
 about 0.6 s; a faster CPU mainly helps with large graphics-card screens.
 
 PC: Python 3.10 or newer on Windows, macOS or Linux. The remote desktop uses Edge
 or Chrome. For encrypted connections `openssl` on the PC and AmiSSL 5.1 or newer
 on the Amiga.
 
+### AmigaOS 4
+
+`amigentd.os4` is a native PowerPC program (from 1.8.0). `amigent-setup`, its
+`--update` and *Amigent-Update* pick it on AmigaOS 4 and never put a 68k build
+over it. Not in this build yet:
+
+- screen text (`amiga_screen_text`, `amiga_wait_text`, `amiga_click_text`): the
+  agent looks at pictures, or at `amiga_ui_tree`, instead
+- the debug log (`amiga_debug_log`, ARexx `MARK`) and tracepoints (`amiga_trace`)
+- mouse clicks and moves through the port's hardware (`hardware=True`)
+
+A job that only runs `Execute script` returns no output there, because AmigaOS 4
+does not pass the redirection on to the script's lines; `amiga_job` says so. Give
+it the lines themselves instead.
+
 ## Manual installation
 
 ### On the Amiga
 
 Copy [`amigentd`](../src/amigent/amiga/bin/amigentd) to the Amiga, or unpack
-`amigent-1.0.0.lha` from the releases. If the Amiga has a browser or wget but
-no other way in, `amigent-setup --serve` (see below) offers both builds on the
+the archive from Aminet or the releases. If the Amiga has a browser or wget but
+no other way in, `amigent-setup --serve` (see below) offers `amigentd` and `amigentd.000` on the
 network for 30 minutes and prints the address to open. Then start it:
 double-click the icon, or `amigentd SETUP` in a Shell (`amigentd.000 SETUP` on a
 68000, `amigentd.os4 SETUP` on AmigaOS 4).
@@ -91,7 +105,7 @@ environment.
 
 Without an address, `amigent-setup` searches your own /24 network; with one,
 for example `amigent-setup 192.168.1.50`, it goes straight there. It copies
-`amigentd` (the 68000 build on a 68000) and the scripts to the Amiga, adds
+`amigentd` (the 68000 build on a 68000, the native one on AmigaOS 4) and the scripts to the Amiga, adds
 `amigentd` to `S:User-Startup`, creates the key and, with `openssl` available,
 the certificate. It remembers the Amiga under a name, "Amiga" unless you give
 `--name A1200`.
@@ -1201,6 +1215,10 @@ settings and menu entries; see
 | `AMIGENT_NO_UPDATE_CHECK` | | `1` stops looking for new releases (also `python -m amigent.update off`) |
 | `AMIGENT_POWER_STATE_CMD` | none | a command whose last line says the power state, noted with a hang by `amiga_watchdog` |
 | `AMIGENT_NAME` | `AI agent on <PC> (<number>)` | the name this agent's connections give amigentd, shown to others waiting for a turn |
+| `AMIGENT_COLOUR` | exact for the agent, *Automatic* in the remote desktop | graphics card screens: `full` always exact, `auto` busy parts roughly first, `fast` 256 colours |
+| `AMIGENT_OPENSSL` | found by itself | the `openssl` program to use |
+| `AMIGENT_FFMPEG` | `ffmpeg` on the path | the ffmpeg program, for a capture device |
+| `AMIGENT_SSH` | `ssh` | the ssh program, for `amiga_pistorm` |
 
 An Amiga's entry in `amigas.json` can also hold `"gdb"`, `"winuae"`,
 `"winuae_config"` (its `.uae` file, for `amiga_emulator("launch")`), `"pi"`
@@ -1213,7 +1231,7 @@ On the Amiga, `amigentd` takes `SETUP`, `KEY=file`, `PORT=number`, `QUIET`,
 (default 3) and `CX_PRIORITY=number` from the command line or, started from Workbench,
 from the tool types of its icon. It answers ARexx on the port `AMIGENT` (`STATUS`,
 `CLIENTS`, `VERSION`, `PAUSE`, `RESUME`, `ACTIVATEWINDOW`, `TYPE`, `KEY`, `BUSY`,
-`HANDS`, `TAKE`, `GIVE`, `ENDTURN`, `HANDSOFF`, `HANDSON`, `HELP`, `QUIT`; see
+`HANDS`, `TAKE`, `GIVE`, `ENDTURN`, `HANDSOFF`, `HANDSON`, `MARK`, `HELP`, `QUIT`; see
 [the protocol](PROTOCOL.md#arexx)), and `amigent-status` shows the same in a small
 window, with whose turn it is and a hands-off button. `amigent-monitor` opens a window that lists what the agent does: each tool
 it calls and the commands, files, clicks and keys that reach `amigentd`. Its tool
@@ -1343,8 +1361,8 @@ machine's last run to it.
 ### Apollo V4 / 68080 (source-only)
 
 Release packages (wheels, source distributions, and Aminet `.lha` archives) ship
-the classic `amigentd`, `amigentd.000`, `amigent-status`, and `amigent-monitor`
-executables only. No prebuilt `amigentd.apollo`, `amigent-apollo-probe`, or
+`amigentd`, `amigentd.000`, `amigentd.os4`, `amigent-status` and `amigent-monitor`,
+but nothing built for ApolloOS. No prebuilt `amigentd.apollo`, `amigent-apollo-probe`, or
 `amigent-monitor.apollo` executable is included in upstream release packages.
 `amigent-setup` keeps an existing Apollo daemon in place during a normal update
 when no packaged `amigentd.apollo` is present (`--force` installs classic `amigentd`).

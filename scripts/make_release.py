@@ -107,8 +107,8 @@ features need both. From 1.5.0 on Amigent tells you when a new release is
 out and offers the update.
 
 Requirements: AmigaOS 2.04 or newer (encryption needs OS 3.0 and AmiSSL),
-any CPU from the 68000 on (a Vampire's 68080 runs the plain amigentd), a
-TCP/IP stack with bsdsocket.library. On the PC or Mac: Python 3.10 or newer.
+any CPU from the 68000 on (a Vampire's 68080 runs the plain amigentd), or
+AmigaOS 4 on PowerPC (amigentd.os4); a TCP/IP stack with bsdsocket.library. On the PC or Mac: Python 3.10 or newer.
 
 Tool types of the icon: SETUP (accept the first install from the PC),
 KEY=<file> (default S:amigent.key), PORT=<n> (default 6801), QUIET, TLSONLY,
@@ -152,7 +152,7 @@ Uploader:     akustikrausch@gmail.com (Andreas Wendorf)
 Type:         comm/net
 Version:      {__version__}
 """ + (f"Replaces:     {REPLACES}\n" if REPLACES else "") + """\
-Architecture: m68k-amigaos >= 2.0.4
+Architecture: m68k-amigaos >= 2.0.4; ppc-amigaos >= 4.1.0
 Distribution: Aminet
 Requires:     a TCP/IP stack with bsdsocket.library, such as Roadshow
 """
@@ -197,32 +197,49 @@ the network and sets everything up from the PC.
 
 NEW IN THIS VERSION
 
-- Turns: several AI agents, a remote desktop and you share one Amiga.
-  Looking is always free; what changes something waits its turn. An agent
-  takes a turn for an install or a test run, the others wait in line by
-  priority and are told who has the Amiga, for how long and why.
-- You come first: amigentd tells your own mouse and keyboard from the
-  agents' input, and the agents hold back while you use them, also when
-  you work through the remote desktop.
-- Hands off: Ctrl Alt H on the Amiga (HANDSKEY), Pause agents in the
-  remote desktop, or Amigent switched off in Exchange stops every agent
-  until you let them go on. amigentd is a commodity now.
+Sharing one Amiga
+- Several AI agents, a remote desktop and you share one Amiga. Looking is
+  always free; for an install or a test run an agent takes a turn, and the
+  others wait in line and are told who has the Amiga, for how long and why.
+- You come first: the agents hold back while you use the Amiga's own mouse
+  and keyboard, or the remote desktop.
+- Hands off: Ctrl Alt H on the Amiga (HANDSKEY), Pause agents in the remote
+  desktop, the button in amigent-status, or Amigent switched off in Exchange
+  stops every agent until you let them go on. amigentd is a commodity now.
 - ARexx HANDS, TAKE, GIVE, ENDTURN, HANDSOFF and HANDSON: a script of yours
   can keep the agents off while it runs.
-- amigent-status shows whose turn it is and switches hands off and on.
-- After a warm restart the flight recorder still has the minutes before,
-  and the kprintf log goes on; ARexx MARK adds lines of your own.
-- The last pictures before a hang are kept on the PC, with the time and
-  the power state.
-- Tasks and memory in one call, also several times while a program loads.
-- Clicks through the mouse port itself, for programs that read the
-  buttons from the hardware, such as ProTracker and many games.
-- A remote desktop no longer asks a newer amigentd for an empty picture
-  when it connects, which reset an A4000 with a ZZ9000.
-- Truer colours in the live picture of graphics card screens: no more
-  green-yellow cast and black shadows.
 
-Thanks to midwan for the ZZ9000 fix and to Grassinix for the colour report.
+AmigaOS 4
+- A native PowerPC amigentd, amigentd.os4. Setup and updates pick it by
+  themselves. Screen text, the debug log, tracepoints and mouse input through
+  the port's hardware are not in this build yet.
+- The 68k amigentd checks pointers before it follows them, which avoids two
+  crashes seen when it runs on AmigaOS 4.
+
+Remote desktop and pictures
+- Graphics card screens in full colour instead of 256 colours. Over a slow
+  line, parts with many colours come roughly first and exact once the screen
+  is still; 256 colours can still be chosen.
+- A window you drag moves as an outline and lands once, instead of crawling
+  across the screen picture by picture.
+- Programs that bring their own display, such as ProTracker, can be pictured.
+- The status bar shows the time from a click to the change on the screen.
+- A moved Amiga is found by its key; the search no longer sends the key.
+
+For programs that read the hardware
+- Clicks and mouse moves through the mouse port itself, for ProTracker and
+  many games.
+
+When something goes wrong
+- After a warm restart the flight recorder still has the minutes before, and
+  the kprintf log goes on; ARexx MARK adds lines of your own.
+- The last pictures before a hang can be kept on the PC.
+- Tasks and memory in one call, also several times while a program loads.
+- A remote desktop that connects no longer resets an A4000 with a ZZ9000.
+
+Thanks to kaffeine1 for the AmigaOS 4 build, to midwan for the ZZ9000 fix and
+to Grassinix for the report on wrong colours.
+
 
 TUNED FOR SLOW AMIGAS AND SLOW NETWORKS
 
@@ -233,8 +250,9 @@ and keys are carried out at once, even while a picture is still on its way.
   68000 at 7 MHz, 640x256:  whole screen 0.6-1.0 s, unchanged 80 ms,
                             under 10% of the CPU while the PC watches
   68020 at 14 MHz:          whole screen 0.1 s, 2-3% of the CPU
-  1920x1080 RTG on a plipbox (about 50 KB/s): first picture 1.9 s,
-                            a typed line 0.2 s, unchanged 7 ms
+  1920x1080 RTG on a plipbox (about 50 KB/s), in 256 colours:
+                            first picture 1.9 s, a typed line 0.2 s,
+                            unchanged 7 ms
 
 
 INSTALLATION
@@ -277,10 +295,11 @@ out and offers the update.
 
 REQUIREMENTS
 
-AmigaOS 2.04 or newer, any CPU from the 68000 on, a network connection (a
-plipbox on the parallel port is enough). Encrypted connections need OS 3.0
-and AmiSSL 5.1 or newer. Updating on the Amiga needs ARexx (RexxMast). On
-the PC: Windows, macOS or Linux with Python 3.10 or newer.
+AmigaOS 2.04 or newer, any CPU from the 68000 on, or AmigaOS 4 on PowerPC; a
+network connection (a plipbox on the parallel port is enough). Encrypted
+connections need OS 3.0 and AmiSSL 5.1 or newer. Updating on the Amiga needs
+ARexx (RexxMast). On the PC: Windows, macOS or Linux with Python 3.10 or
+newer.
 
 
 SECURITY
@@ -404,8 +423,12 @@ Tool types of the icon, and the same words as Shell arguments:
 Ctrl-C ends it, and so does QUIT on its @{"ARexx port" link AREXX},
 and Remove in Exchange.
 
-amigentd.000 is the build for a plain 68000, amigentd.os4 the native one
-for AmigaOS 4. A Vampire's 68080 runs the plain amigentd.
+amigentd.000 is the build for a plain 68000. A Vampire's 68080 runs the
+plain amigentd.
+
+amigentd.os4 is the native build for AmigaOS 4. Screen text, the debug
+log, tracepoints and mouse input through the port's hardware are not in
+it yet; the agent looks at pictures there instead.
 """),
     ("AREXX", "ARexx", """
 amigentd answers on the port @{b}AMIGENT@{ub}:
@@ -427,6 +450,7 @@ amigentd answers on the port @{b}AMIGENT@{ub}:
   ENDTURN                  end whoever's turn it is
   HANDSOFF, HANDSON        every agent's hands off, and on again
   MARK <text>              a line into the debug log, as from kprintf
+                           (not on AmigaOS 4)
   HELP                     this list
   QUIT                     end amigentd
 
@@ -501,8 +525,15 @@ programs on the Amiga.
 - amigent-status shows whose turn it is.
 - After a warm restart the flight recorder and the kprintf log still
   have what came before; ARexx MARK adds a line to that log.
-- The last pictures before a hang are kept on the PC.
-- Clicks through the mouse port for programs that read the hardware.
+- The last pictures before a hang can be kept on the PC.
+- A native amigentd for AmigaOS 4, amigentd.os4.
+- Graphics card screens in full colour in the remote desktop and in
+  screenshots.
+- A window dragged in the remote desktop moves as an outline and lands
+  once.
+- Clicks and mouse moves through the mouse port for programs that read
+  the hardware, and pictures of programs with a display of their own.
+- A moved Amiga is found by its key; the search no longer sends it.
 - No more empty picture requests when a remote desktop connects (an
   A4000 with a ZZ9000 reset on them).
 
@@ -536,6 +567,9 @@ Another agent has a turn, or someone pressed the hands-off key. ARexx
 HANDS or amigent-status tell who; Ctrl Alt H again lets the agents
 go on. See @{"Turns" link TURNS}.
 
+@{b}The agent sees no screen text on AmigaOS 4@{ub}
+The native build doesn't record it yet; the agent takes pictures there.
+
 @{b}The Amiga froze or restarted@{ub}
 Ask the agent what happened: amigentd keeps a flight recorder of the
 last minutes, and the agent reads it after the restart.
@@ -543,10 +577,11 @@ last minutes, and the agent reads it after the restart.
 More in the FAQ on the project page.
 """),
     ("NEEDS", "Requirements", """
-AmigaOS 2.04 or newer, any CPU from the 68000 on, a network connection
-with a TCP/IP stack that has bsdsocket.library (a plipbox on the
-parallel port is enough). Encrypted connections need OS 3.0 and AmiSSL
-5.1 or newer. Amigent-Update needs ARexx (RexxMast).
+AmigaOS 2.04 or newer, any CPU from the 68000 on, or AmigaOS 4 on
+PowerPC; a network connection with a TCP/IP stack that has
+bsdsocket.library (a plipbox on the parallel port is enough).
+Encrypted connections need OS 3.0 and AmiSSL 5.1 or newer.
+Amigent-Update needs ARexx (RexxMast).
 
 On the PC or Mac: Windows, macOS or Linux with Python 3.10 or newer.
 """),

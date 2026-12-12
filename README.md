@@ -86,7 +86,7 @@ screen to you. Both can work at once.
 ### On the Amiga
 
 **1.** Copy [`amigentd`](https://github.com/akustikrausch/amigent/blob/main/src/amigent/amiga/bin/amigentd) to the Amiga (`amigentd.000` on a
-68000), or unpack the archive from the
+68000, `amigentd.os4` on AmigaOS 4), or unpack the archive from the
 [releases](https://github.com/akustikrausch/amigent/releases).
 
 **2.** Start it with `amigentd SETUP` in a Shell, or double-click its icon.
@@ -140,7 +140,8 @@ working as before; the new features need both.
 
 ## What you need
 
-- An Amiga with AmigaOS 2.04 or newer, any CPU from the 68000 on, a network connection
+- An Amiga with AmigaOS 2.04 or newer, any CPU from the 68000 on, or AmigaOS 4 on
+  PowerPC ([what its build leaves out](https://github.com/akustikrausch/amigent/blob/main/docs/GUIDE.md#amigaos-4)), a network connection
   (a plipbox on the parallel port is enough) and a TCP/IP stack such as Roadshow.
   An encrypted connection needs OS 3.0 and AmiSSL 5.1 or newer; updating at the
   Amiga itself needs ARexx (RexxMast).
@@ -197,7 +198,8 @@ On a 1920×1080 graphics-card screen over a plipbox (about 50 KB/s):
 ![Seconds per screen update over a plipbox, bar lengths to scale: whole screen as raw pixels 124 s each time; Amigent 1.9 s for the first picture (64 times faster), 170 ms for a typed line (730 times), 7 ms when nothing changed (18,000 times)](https://raw.githubusercontent.com/akustikrausch/amigent/main/docs/screenshots/speed.svg)
 
 The orange bars are what moving the whole screen as raw 24-bit pixels costs on
-that wire, every time; the blue ones are Amigent, measured on a real A1200.
+that wire, every time; the blue ones are Amigent, measured on a real A1200 with
+the picture in 256 colours.
 All numbers, how they were taken and how to repeat them are in
 [docs/PERFORMANCE.md](https://github.com/akustikrausch/amigent/blob/main/docs/PERFORMANCE.md).
 
@@ -206,7 +208,8 @@ All numbers, how they were taken and how to repeat them are in
 ### Everyday use
 
 - **New address after a restart?** Amigent finds the Amiga again by itself. It
-  takes only the one that proves to be yours, and your key stays on the PC.
+  takes only the one that proves to be yours; with amigentd 1.8.0 the search
+  does not send your key.
 - **A graphics card?** Its screens come in full colour. Over a slow line,
   photos and gradients come roughly first and sharpen once the screen is still;
   windows you drag move as an outline and land once.
@@ -250,7 +253,8 @@ All numbers, how they were taken and how to repeat them are in
 - **Developing for the Amiga?** The agent builds and runs your program and
   reads its kprintf and Enforcer output, and keeps a copy of a growing log on
   the PC that survives a crash. Programs that read the mouse buttons from the
-  hardware, such as ProTracker, get clicks through the mouse port itself.
+  hardware, such as ProTracker, get clicks and mouse moves through the mouse
+  port itself, and the agent can picture a display they set up on their own.
 - **Running a test or a benchmark?** *Pause the picture* in the remote desktop
   (or `PAUSE` by ARexx) gives the Amiga's CPU back to it for a while; mouse,
   keys and files keep working.

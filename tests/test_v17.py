@@ -261,6 +261,45 @@ def test_job_of_several_lines_redirects_each_line(monkeypatch):
     assert "If WARN" in body and "EndIf" in body and "If >>" not in body and "EndIf >>" not in body
 
 
+@pytest.mark.parametrize("info, each_line", [
+    ({"arch": "ppc", "exec_version": "53.70"}, True),
+    ({"exec_version": "53.70"}, True),  # the 68k build under AmigaOS 4's emulation
+    ({"exec_version": "47.99"}, False),
+])
+def test_job_of_several_lines_on_amigaos4(monkeypatch, info, each_line):
+    """AmigaOS 4: a redirection of Execute ends before its lines run, the whole output was lost."""
+    from amigent import server
+    sent = []
+    ctl = type("C", (), {"sysinfo": lambda self: info})()
+    session = type("S", (), {"ctl": ctl, "self_path": {}})()
+    monkeypatch.setattr(server, "_next_job", lambda: 9)
+    monkeypatch.setattr(server, "_amigentd_path", lambda: "C:amigentd")
+    monkeypatch.setattr(server, "_with_ctl", lambda f: f())
+    monkeypatch.setattr(server, "perform", lambda ctl, reqs: sent.extend(reqs) or [None] * len(reqs))
+    monkeypatch.setattr(server, "_session", lambda: session)
+    server._start_job("List SYS:C\nEcho omega")
+    body = [r for r in sent if r.path.endswith("lines")][0].payload.decode()
+    script = [r for r in sent if r.path.endswith("script")][0].payload.decode()
+    assert ("List >>" in body and "Echo >>" in body) is each_line
+    assert ("FOLLOW" in script) is not each_line
+    sent.clear()
+    server._start_job("List SYS:C")  # one line keeps the pipe everywhere
+    assert "FOLLOW" in [r for r in sent if r.path.endswith("script")][0].payload.decode()
+
+
+def test_a_lone_execute_on_amigaos4_says_that_its_output_is_missing(monkeypatch):
+    from amigent import server
+    flat = [False]
+    monkeypatch.setattr(server, "_note_no_os", lambda command: "")
+    monkeypatch.setattr(server, "_start_job", lambda command: 1)
+    monkeypatch.setattr(server, "_wait_job", lambda number, wait: "")
+    monkeypatch.setattr(server, "_execute_redirects", lambda: flat[0])
+    assert server.amiga_job("Execute RAM:x") == server.NO_EXECUTE_OUTPUT
+    assert server.amiga_job("Copy a b") == ""
+    flat[0] = True
+    assert server.amiga_job("Execute RAM:x") == ""
+
+
 def test_no_tab_goes_through_t_str():
     """t_str turns tabs into spaces (it carries names and free text): a field's
     tab must come from t_tab, or the PC sees "P AK0" where it splits "P\\tAK0"."""

@@ -61,10 +61,27 @@ def setup(args):
     return server
 
 
+# What the native AmigaOS 4 amigentd does not have (GUIDE.md), or reads at 68k addresses
+NOT_ON_OS4 = {
+    "trace": "no tracepoints",
+    "memory": "no 68k jump tables to read",
+    "probes": "the page of the 68k vectors is not there",
+    "screen_text": "no screen text",
+    "wait": "no screen text",
+    "debug": "no debug log",
+}
+
+
 class Run:
     def __init__(self, server, args):
         self.s, self.args, self.results = server, args, []
         self.session = server.session
+
+    def native_os4(self) -> bool:
+        try:
+            return self.session.ctl.sysinfo().get("arch") == "ppc"
+        except Exception:  # noqa: BLE001  the checks tell what is wrong
+            return False
 
     def check(self, name, fn):
         if self.args.only and name not in self.args.only:
@@ -709,8 +726,11 @@ def main() -> int:
     args = p.parse_args()
     run = Run(setup(args), args)
     print(f"Amigent regression against {args.host}:{args.port}, {time.strftime('%Y-%m-%d %H:%M')}")
+    native = run.native_os4()
     for name in ORDER:
-        run.check(name, getattr(run, name))
+        missing = NOT_ON_OS4.get(name) if native else None
+        run.check(name, (lambda why=missing: f"skip: native AmigaOS 4 build, {why}") if missing
+                  else getattr(run, name))
     failed = [r for r in run.results if r[0] == "FAIL"]
     summary = (f"{sum(r[0] == 'PASS' for r in run.results)} passed, {len(failed)} failed, "
                f"{sum(r[0] == 'SKIP' for r in run.results)} skipped")

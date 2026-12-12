@@ -1013,6 +1013,19 @@ def _amigentd_path() -> str:
     return _session().self_path["path"]
 
 
+def _execute_redirects() -> bool:
+    """Whether a redirection of Execute holds for the lines of its script. Not on
+    AmigaOS 4: there it ends before they run, as on OS 3.1."""
+    known = _session().self_path
+    if "execute_redirects" not in known:
+        from .setup import amigaos4
+        try:
+            known["execute_redirects"] = not amigaos4(_with_ctl(_session().ctl.sysinfo))
+        except AmigaError:
+            return True
+    return known["execute_redirects"]
+
+
 @mcp.tool()
 def amiga_job(command: str, wait: float = 600) -> str:
     """Run a long command at low priority in the background and return its output.
@@ -1035,6 +1048,8 @@ def amiga_job(command: str, wait: float = 600) -> str:
     number = _start_job(command)
     said = _wait_job(number, wait)
     if said is not None:
+        if not said and _script_alone(command) and not _execute_redirects():
+            return NO_EXECUTE_OUTPUT
         return said
     _watch_job(number, command)
     return (f"job {number} still running; amiga_job_output({number}) shows what it printed, "
@@ -1042,6 +1057,16 @@ def amiga_job(command: str, wait: float = 600) -> str:
 
 
 _SCRIPT_WORDS = {"if", "else", "endif", "skip", "lab", "quit", "failat", "endcli", "endshell"}
+
+
+NO_EXECUTE_OUTPUT = ("(the script ended with rc 0; AmigaOS 4 does not hand on what the lines of an Execute "
+                     "script print. To see it, give the lines themselves as the command, one per line)")
+
+
+def _script_alone(command: str) -> bool:
+    """One line that runs a script with Execute."""
+    lines = [x for x in command.strip().splitlines() if x.strip()]
+    return len(lines) == 1 and lines[0].split(None, 1)[0].strip('"').lower() in ("execute", "c:execute")
 
 
 def _script_word(line: str) -> bool:
@@ -1058,11 +1083,13 @@ def _start_job(command: str, title: str = "") -> int:
     lines = [x for x in command.strip().splitlines() if x.strip()]
     extra = []
     me = _amigentd_path()
+    if len(lines) > 1 and me and not _execute_redirects():
+        me = ""
     if len(lines) > 1 and me:  # a redirection only takes one line: several go as a script of their own
         extra = [Request.write(_job_file(number, "lines"), ("\n".join(lines) + "\n").encode("iso-8859-1", "replace"))]
         command = f"Execute {_job_file(number, 'lines')}"
     if len(lines) > 1 and not me:
-        # Without the pipe (OS 3.1, amigentd before 1.4.0) a redirection of Execute
+        # Without the pipe (OS 3.1, AmigaOS 4, amigentd before 1.4.0) a redirection of Execute
         # itself ends before its lines run, and their output went to the cli file:
         # each line appends on its own.
         text = "".join((x if _script_word(x) else _redirect(x, f">>{out}")[0]) + "\n" for x in lines)

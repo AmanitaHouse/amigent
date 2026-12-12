@@ -61,6 +61,8 @@
  "language_auto": "Αυτόματα",
  "about_project": "Σελίδα του έργου",
  "about_changes": "Τι νέο υπάρχει",
+ "about_donations": "Δωρεές",
+ "donate": "Δωρεά…",
  "close": "Κλείσιμο",
  "exists": "Το {path} υπάρχει ήδη. Να αντικατασταθεί;",
  "saved": "Αποθηκεύτηκε: {path}",

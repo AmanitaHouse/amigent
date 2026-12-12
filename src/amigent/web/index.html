@@ -20,6 +20,7 @@
   <symbol id="i-full" viewBox="0 0 20 20"><path d="M3 7.5V3h4.5M12.5 3H17v4.5M17 12.5V17h-4.5M7.5 17H3v-4.5"/></symbol>
   <symbol id="i-shot" viewBox="0 0 20 20"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h2l1.2-2h4.6L13.5 5h2A1.5 1.5 0 0 1 17 6.5v8a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5z"/><circle cx="10" cy="10.5" r="3"/></symbol>
   <symbol id="i-restart" viewBox="0 0 20 20"><path d="M16 10a6 6 0 1 1-1.8-4.3M16 3.5v3.2h-3.2"/></symbol>
+  <symbol id="i-heart" viewBox="0 0 20 20"><path d="M10 16.5S3 12.3 3 7.6A3.6 3.6 0 0 1 10 6a3.6 3.6 0 0 1 7 1.6c0 4.7-7 8.9-7 8.9z"/></symbol>
   <symbol id="i-about" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5"/><path d="M10 9v5M10 6.2v.1"/></symbol>
   <symbol id="i-panel" viewBox="0 0 20 20"><rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M12.5 3.5v13"/></symbol>
   <symbol id="i-more" viewBox="0 0 20 20"><circle cx="4.5" cy="10" r=".9"/><circle cx="10" cy="10" r=".9"/><circle cx="15.5" cy="10" r=".9"/></symbol>
@@ -310,6 +311,7 @@
   </div>
   <button role="menuitem" id="m-report"><svg><use href="#i-about"/></svg><span data-i18n="report">Problem report…</span></button>
   <button role="menuitem" id="m-keys"><svg><use href="#i-keyboard"/></svg><span data-i18n="shortcuts">Keyboard shortcuts</span></button>
+  <button role="menuitem" id="m-donate"><svg><use href="#i-heart"/></svg><span data-i18n="donate">Donate…</span></button>
   <button role="menuitem" id="m-about"><svg><use href="#i-about"/></svg><span data-i18n="about">About Amigent</span></button>
 </div>
 
@@ -343,6 +345,10 @@
     <div class="buttons">
       <button value="cancel" data-i18n="cancel">Cancel</button>
       <button id="preview-go" value="send" class="primary" data-i18n="send">Send</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="images-dialog" aria-labelledby="images-title">
   <form method="dialog">
     <h3 id="images-title" data-i18n="images_title">Files in a backup</h3>
@@ -458,6 +464,7 @@
         <dt data-i18n="about_project">Project page</dt><dd><a class="link" href="https://github.com/akustikrausch/amigent" target="_blank" rel="noopener">github.com/akustikrausch/amigent</a></dd>
         <dt data-i18n="about_changes">What's new</dt><dd><a class="link" href="https://github.com/akustikrausch/amigent/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG.md</a></dd>
         <dt data-i18n="about_by">Made by</dt><dd>Akustikrausch · Andreas Wendorf</dd>
+        <dt data-i18n="about_donations">Donations</dt><dd><a class="link" id="about-donate" href="https://paypal.me/akustikrausch" target="_blank" rel="noopener">paypal.me/akustikrausch</a></dd>
         <dt data-i18n="about_license">License</dt><dd>MIT</dd>
         <dt data-i18n="about_thanks">Thanks</dt><dd data-i18n="thanks_text">tbdye for amigactld (GPLv3), Volker Barthelmann for vbcc, reinauer and AmanitaHouse for pull requests</dd>
       </dl>
@@ -501,7 +508,7 @@
         <dt data-i18n="link_address">Address</dt><dd id="about-address">–</dd>
         <dt data-i18n="link_port">Port</dt><dd id="about-port">–</dd>
         <dt data-i18n="link_tls">Encryption</dt><dd id="about-tls">–</dd>
-        <dt data-i18n="link_protocol">Protocol</dt><dd id="about-protocol">–</dd>
+        <dt data-i18n="link_protocol">Protocol</dt><dd id="about-link-protocol">–</dd>
         <dt data-i18n="link_speed">Link speed</dt><dd id="about-speed">–</dd>
         <dt data-i18n="st_ping">Ping</dt><dd id="about-ping">–</dd>
         <dt data-i18n="link_picture">Picture</dt><dd id="about-picture">–</dd>

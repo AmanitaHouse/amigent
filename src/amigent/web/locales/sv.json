@@ -61,6 +61,8 @@
  "language_auto": "Automatiskt",
  "about_project": "Projektsida",
  "about_changes": "Nyheter",
+ "about_donations": "Donationer",
+ "donate": "Donera…",
  "close": "Stäng",
  "exists": "{path} finns redan. Ersätta?",
  "saved": "Sparade {path}",

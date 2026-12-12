@@ -284,6 +284,12 @@ All numbers, how they were taken and how to repeat them are in
 
 More in the [guide](https://github.com/akustikrausch/amigent/blob/main/docs/GUIDE.md) and the [FAQ](https://github.com/akustikrausch/amigent/blob/main/docs/FAQ.md).
 
+## Donate
+
+Amigent is free. If you like it, you can support its author:
+
+<a href="https://paypal.me/akustikrausch"><img src="https://img.shields.io/badge/PayPal-paypal.me%2Fakustikrausch-00457C?logo=paypal&logoColor=white" alt="Donate with PayPal: paypal.me/akustikrausch"></a>
+
 ## License
 
 MIT, see [LICENSE](https://github.com/akustikrausch/amigent/blob/main/LICENSE). By Andreas Wendorf (Akustikrausch).

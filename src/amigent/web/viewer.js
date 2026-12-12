@@ -366,7 +366,7 @@
     $("about-address").textContent = where() || "–";
     $("about-port").textContent = link.port || "–";
     $("about-tls").textContent = link.tls === undefined ? "–" : t(link.tls ? "link_tls_on" : "link_tls_off");
-    $("about-protocol").textContent = link.protocol || "–";
+    $("about-link-protocol").textContent = link.protocol || "–";
     const warn = amiga.pc_outdated ? t("pc_outdated") : link.amiga_outdated ? t("amiga_outdated") : "";
     $("about-warn").textContent = warn;
     $("about-warn").hidden = !warn;
@@ -1431,6 +1431,7 @@ registerProcessor("amigent-pcm", AmigentPcm);
 
   $("m-update").addEventListener("click", () => openAbout("ab-tab-amigent"));
   $("m-keys").addEventListener("click", () => openAbout("ab-tab-keys"));
+  $("m-donate").addEventListener("click", () => window.open($("about-donate").href, "_blank", "noopener"));
   $("m-about").addEventListener("click", () => openAbout("ab-tab-amigent"));
   $("status-link").addEventListener("click", () => openAbout("ab-tab-link"));
   $("st-version").addEventListener("click", () => openAbout("ab-tab-amigent"));
@@ -2395,6 +2396,7 @@ registerProcessor("amigent-pcm", AmigentPcm);
   // Texts first: state messages before that would show their keys.
   UI.ready.then(() => {
     applyLanguage();
+    paintColourMenus();
     paintGame();
     paintUpdate();
     showPaused(0);

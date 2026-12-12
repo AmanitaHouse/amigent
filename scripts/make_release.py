@@ -138,6 +138,9 @@ into it through your keymap (keys in angle brackets: <return>, <ctrl c>),
 KEY <name> presses one key, BUSY says whether a menu or a popup holds
 Intuition up.
 
+Amigent is free. If you like it, you can support its author:
+https://paypal.me/akustikrausch
+
 Licence: MIT, see LICENSE.
 """
 
@@ -314,6 +317,9 @@ port to the internet.
 Source, documentation and the wire protocol:
 https://github.com/akustikrausch/amigent
 
+Amigent is free. If you like it, you can support its author:
+https://paypal.me/akustikrausch
+
 Licence: MIT.
 """
 
@@ -339,6 +345,7 @@ that comes from the internet.
   @{" If it doesn't work " link TROUBLE}  the usual causes
   @{" Requirements       " link NEEDS}
   @{" Security           " link SECURITY}
+  @{" Donate             " link DONATE}  support the author
   @{" Licence            " link LICENCE}
 
 Source, the full guide and the wire protocol:
@@ -592,6 +599,11 @@ certificate made for this Amiga. With TLSONLY it takes nothing else
 from other computers.
 
 Keep it in your home network; do not open its port to the internet.
+"""),
+    ("DONATE", "Donate", """
+Amigent is free. If you like it, you can support its author:
+
+  https://paypal.me/akustikrausch
 """),
     ("LICENCE", "Licence", """
 MIT, see the file LICENSE in this drawer.

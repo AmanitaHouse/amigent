@@ -61,6 +61,8 @@
  "language_auto": "Automaattinen",
  "about_project": "Projektin sivu",
  "about_changes": "Uutta",
+ "about_donations": "Lahjoitukset",
+ "donate": "Lahjoita…",
  "close": "Sulje",
  "exists": "{path} on jo olemassa. Korvataanko?",
  "saved": "Tallennettu {path}",

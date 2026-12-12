@@ -61,6 +61,8 @@
  "language_auto": "Автоматически",
  "about_project": "Страница проекта",
  "about_changes": "Что нового",
+ "about_donations": "Пожертвования",
+ "donate": "Поддержать…",
  "close": "Закрыть",
  "exists": "{path} уже есть. Заменить?",
  "saved": "Сохранено {path}",

@@ -61,6 +61,8 @@
  "language_auto": "Automatisk",
  "about_project": "Projektside",
  "about_changes": "Nyheder",
+ "about_donations": "Donationer",
+ "donate": "Donér…",
  "close": "Luk",
  "exists": "{path} findes allerede. Erstat den?",
  "saved": "Gemt {path}",

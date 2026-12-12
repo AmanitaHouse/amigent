@@ -61,6 +61,8 @@
  "language_auto": "Automaticky",
  "about_project": "Stránka projektu",
  "about_changes": "Novinky",
+ "about_donations": "Dary",
+ "donate": "Prispieť…",
  "close": "Zavrieť",
  "exists": "{path} už existuje. Nahradiť?",
  "saved": "Uložené {path}",

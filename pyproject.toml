@@ -30,6 +30,7 @@ Homepage = "https://github.com/akustikrausch/amigent"
 Documentation = "https://github.com/akustikrausch/amigent/blob/main/docs/GUIDE.md"
 Changelog = "https://github.com/akustikrausch/amigent/blob/main/CHANGELOG.md"
 Issues = "https://github.com/akustikrausch/amigent/issues"
+Donate = "https://paypal.me/akustikrausch"
 
 [project.scripts]
 amigent-server = "amigent.server:main"

@@ -61,6 +61,8 @@
  "language_auto": "Automático",
  "about_project": "Página del proyecto",
  "about_changes": "Novedades",
+ "about_donations": "Donaciones",
+ "donate": "Donar…",
  "close": "Cerrar",
  "exists": "{path} ya existe. ¿Reemplazarlo?",
  "saved": "Guardado {path}",

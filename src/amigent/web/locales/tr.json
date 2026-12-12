@@ -61,6 +61,8 @@
  "language_auto": "Otomatik",
  "about_project": "Proje sayfası",
  "about_changes": "Yenilikler",
+ "about_donations": "Bağışlar",
+ "donate": "Bağış yap…",
  "close": "Kapat",
  "exists": "{path} zaten var. Üzerine yazılsın mı?",
  "saved": "Kaydedildi: {path}",

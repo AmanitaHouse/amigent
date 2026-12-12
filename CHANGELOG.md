@@ -126,6 +126,14 @@ Versions follow [semver](https://semver.org). The number lives in
 - On AmigaOS 4 `amiga_job` with several lines returns their output again; it was lost,
   because a redirection of Execute does not hold for the lines of its script there. For a
   lone `Execute script` the answer says that its output is missing.
+- A way to support the author by PayPal: *Donate…* in the remote desktop's ⋯ menu, a
+  line in *About Amigent*, the README, the Amiga help and the project pages. Amigent
+  itself never asks for it and sends nothing there.
+- Fixed: *About Amigent*, *Type text*, *Restart Amiga*, *Capture device*, *Problem
+  report* and *Files in a backup* opened without being visible in the remote desktop
+  (since 1.7.0); the dialog before them in the page was not closed.
+- Fixed: the remote desktop's *Connection* tab shows its protocol, and the menu shows
+  the chosen picture colours in words from the start.
 
 ## 1.7.0 (2026-12-06)
 

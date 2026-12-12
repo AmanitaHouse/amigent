@@ -61,6 +61,8 @@
  "language_auto": "Automatikus",
  "about_project": "Projektoldal",
  "about_changes": "Újdonságok",
+ "about_donations": "Adományok",
+ "donate": "Támogatás…",
  "close": "Bezárás",
  "exists": "{path} már létezik. Lecseréled?",
  "saved": "Mentve: {path}",

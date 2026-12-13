@@ -3,7 +3,7 @@
 Versions follow [semver](https://semver.org). The number lives in
 `src/amigent/__init__.py`, everything else reads it from there.
 
-## 1.8.0 (unreleased)
+## 1.8.0 (2026-12-13)
 
 - Turns: several AI agents, a person at the remote desktop and the person at the
   Amiga share one Amiga. Looking stays free for everybody (pictures, screen text,
